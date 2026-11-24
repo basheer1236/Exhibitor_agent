@@ -12,6 +12,7 @@ def build_page_url(
     parameter: str,
     value: int,
     path_pattern: str | None = None,
+    additional_query_params: dict[str, str] | None = None,
 ) -> str:
     parsed = urlparse(url)
 
@@ -21,13 +22,16 @@ def build_page_url(
 
     if effective_pattern:
         new_path = effective_pattern.replace("{page}", str(value))
+        query = parse_qs(parsed.query, keep_blank_values=True)
+        for key, param_value in (additional_query_params or {}).items():
+            query.setdefault(key, [param_value])
         return urlunparse(
             (
                 parsed.scheme,
                 parsed.netloc,
                 new_path,
                 parsed.params,
-                parsed.query,
+                urlencode(query, doseq=True),
                 parsed.fragment,
             )
         )
@@ -36,6 +40,9 @@ def build_page_url(
         parsed.query,
         keep_blank_values=True
     )
+
+    for key, param_value in (additional_query_params or {}).items():
+        query.setdefault(key, [param_value])
 
     query[parameter] = [str(value)]
 
@@ -67,6 +74,7 @@ def fetch_pages(
     path_pattern: str | None = None,
     total_pages: int | None = None,
     step: int = 1,
+    additional_query_params: dict[str, str] | None = None,
 ) -> Iterator[dict]:
 
     if budget is None:
@@ -99,6 +107,7 @@ def fetch_pages(
             parameter,
             param_val,
             path_pattern=path_pattern,
+            additional_query_params=additional_query_params,
         )
 
         # Stop if pagination URL stopped changing

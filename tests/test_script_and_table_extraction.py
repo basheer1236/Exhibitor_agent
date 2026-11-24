@@ -106,6 +106,67 @@ def test_extract_from_tables():
     assert records[1].website == "https://beaconauto.com"
 
 
+def test_extract_from_tables_with_products_country_and_header_filtering():
+    """Verify that 4-column tables (Company, Product Name, Country, Hall Number)
+    extract products, country, discard header rows, and do not leak 'Number' as hall."""
+    html = """
+    <html>
+    <body>
+        <table>
+            <tr>
+                <td>Company</td>
+                <td>Product Name</td>
+                <td>Country</td>
+                <td>Hall Number</td>
+            </tr>
+            <tr>
+                <td>A & D Instruments India Pvt. Ltd.</td>
+                <td>Packaging machinery, Measuring & testing instruments</td>
+                <td>India</td>
+                <td>-</td>
+            </tr>
+            <tr>
+                <td>A Innovative International Ltd.</td>
+                <td>Food processing</td>
+                <td>India</td>
+                <td>-</td>
+            </tr>
+            <tr>
+                <td>Aasted Aps</td>
+                <td>Food processing</td>
+                <td>Denmark</td>
+                <td>Hall 4</td>
+            </tr>
+        </table>
+    </body>
+    </html>
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    records = _extract_from_tables(soup, "https://example.com/exhibitors")
+
+    # Header row should be excluded
+    assert len(records) == 3
+    assert not any(r.company_name.lower() == "company" for r in records)
+
+    r1 = records[0]
+    assert r1.company_name == "A & D Instruments India Pvt. Ltd."
+    assert r1.country == "India"
+    assert "Packaging machinery" in r1.products
+    assert "Measuring & testing instruments" in r1.products
+    assert r1.hall is None or r1.hall != "Number"
+
+    r2 = records[1]
+    assert r2.company_name == "A Innovative International Ltd."
+    assert r2.country == "India"
+    assert r2.products == ["Food processing"]
+
+    r3 = records[2]
+    assert r3.company_name == "Aasted Aps"
+    assert r3.country == "Denmark"
+    assert r3.products == ["Food processing"]
+    assert r3.hall == "Hall 4"
+
+
 def test_empty_table_with_script_dataset_fallback():
     """Verify that when a table is an empty shell in static HTML, script dataset is extracted."""
     html = """

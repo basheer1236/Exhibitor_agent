@@ -73,9 +73,8 @@ def test_csv_exporter_creates_valid_csv():
     assert "https://test.com" in lines[1]
 
 
-@pytest.mark.anyio
-async def test_dashboard_endpoint_serves_html():
-    response = await serve_dashboard()
+def test_dashboard_endpoint_serves_html():
+    response = serve_dashboard()
     assert response.status_code == 200
     assert "text/html" in response.headers["content-type"]
     html_text = response.body.decode("utf-8")
@@ -84,23 +83,20 @@ async def test_dashboard_endpoint_serves_html():
     assert "Download Excel (.xlsx)" in html_text
 
 
-@pytest.mark.anyio
-async def test_pipeline_stream_endpoint():
-    response = await pipeline_stream()
+def test_pipeline_stream_endpoint():
+    response = pipeline_stream()
     assert response.status_code == 200
     assert "text/event-stream" in response.headers["content-type"]
 
 
-@pytest.mark.anyio
-async def test_scrape_api_validation_rejects_invalid_url():
+def test_scrape_api_validation_rejects_invalid_url():
     with pytest.raises(HTTPException) as exc_info:
-        await api_scrape(ScrapeRequest(url="ftp://bad-scheme.com"))
+        api_scrape(ScrapeRequest(url="ftp://bad-scheme.com"))
     assert exc_info.value.status_code == 400
     assert "URL must start with http://" in exc_info.value.detail
 
 
-@pytest.mark.anyio
-async def test_download_endpoints_with_mock_job():
+def test_download_endpoints_with_mock_job():
     test_job_id = "test-job-999"
     JOB_STORE[test_job_id] = {
         "job_id": test_job_id,
@@ -130,27 +126,26 @@ async def test_download_endpoints_with_mock_job():
     }
 
     # 1. Download Excel
-    resp_xlsx = await download_excel(job_id=test_job_id)
+    resp_xlsx = download_excel(job_id=test_job_id)
     assert resp_xlsx.status_code == 200
     assert resp_xlsx.media_type == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     assert "attachment; filename=" in resp_xlsx.headers["Content-Disposition"]
     assert resp_xlsx.body[:2] == b"PK"
 
     # 2. Download CSV
-    resp_csv = await download_csv(job_id=test_job_id)
+    resp_csv = download_csv(job_id=test_job_id)
     assert resp_csv.status_code == 200
     assert resp_csv.media_type == "text/csv; charset=utf-8"
     assert "Apex Engineering" in resp_csv.body.decode("utf-8-sig")
 
     # 3. Download JSON
-    resp_json = await download_json(job_id=test_job_id)
+    resp_json = download_json(job_id=test_job_id)
     assert resp_json.status_code == 200
     assert resp_json.media_type == "application/json; charset=utf-8"
     assert b'"job_id": "test-job-999"' in resp_json.body
 
 
-@pytest.mark.anyio
-async def test_download_endpoints_404_for_unknown_job():
+def test_download_endpoints_404_for_unknown_job():
     with pytest.raises(HTTPException) as exc_info:
-        await download_excel(job_id="unknown-id")
+        download_excel(job_id="unknown-id")
     assert exc_info.value.status_code == 404

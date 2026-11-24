@@ -83,6 +83,52 @@ def test_bootstrap_row_offcanvas_not_treated_as_global_layout():
     assert not _is_inside_global_layout(box)
 
 
+def test_elementor_company_name_label_takes_precedence_over_enquiry_link():
+    html = """
+    <html><body>
+        <div class="jet-listing-grid__item">
+            <div class="elementor-element elementor-element-cd51fb2 e-con-full e-flex e-con e-child">
+                <h3>A &amp; B CREA...</h3>
+                <p><b>Stand No:</b> B11/36-40</p>
+                <p><b>Company Name:</b> A &amp; B CREATION</p>
+                <p><b>City:</b> MORADABAD</p>
+                <p><b>Product Category:</b> HANDICRAFTS</p>
+                <a class="elementor-button">Enquire Now</a>
+            </div>
+        </div>
+        <div class="jet-listing-grid__item">
+            <div class="elementor-element elementor-element-cd51fb2 e-con-full e-flex e-con e-child">
+                <h3>GLASS WORLD</h3>
+                <p><b>Stand No:</b> B07/22-24</p>
+                <p><b>Company Name:</b> GLASS WORLD</p>
+                <p><b>City:</b> MORADABAD</p>
+                <p><b>Product Category:</b> GLASSWARE</p>
+                <a class="elementor-button">Enquire Now</a>
+            </div>
+        </div>
+        <div class="jet-listing-grid__item">
+            <div class="elementor-element elementor-element-cd51fb2 e-con-full e-flex e-con e-child">
+                <h3>PMC EXPORTS</h3>
+                <p><b>Stand No:</b> B12/01</p>
+                <p><b>Company Name:</b> PMC EXPORTS</p>
+                <p><b>City:</b> MORADABAD</p>
+                <p><b>Product Category:</b> HANDICRAFTS</p>
+                <a class="elementor-button">Enquire Now</a>
+            </div>
+        </div>
+    </body></html>
+    """
+
+    records = extract_html_records(html, "https://indiaexpomart.in/exhibitor-directory/")
+
+    records_by_name = {record.company_name: record for record in records}
+    assert set(records_by_name) == {"A & B CREATION", "GLASS WORLD", "PMC EXPORTS"}
+    assert records_by_name["A & B CREATION"].booth == "B11/36-40"
+    assert records_by_name["A & B CREATION"].city == "MORADABAD"
+    assert records_by_name["A & B CREATION"].category == ["HANDICRAFTS"]
+    assert records_by_name["A & B CREATION"].description is None
+
+
 
 def test_filter_sidebar_excluded_and_wrapped_cards_extracted():
     """Verify sidebar filter tree items are rejected and grid cards wrapped in <a> are properly extracted."""

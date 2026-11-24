@@ -123,13 +123,18 @@ class BrowserClient:
                 req_url = req.url
                 res_type = req.resource_type
 
-                # Resource control: block heavy non-essential media
+                # Resource control: block heavy media and fonts, but NEVER block JS scripts or CSS stylesheets essential for Next.js/React hydration
                 if res_type in {"image", "media", "font"}:
                     try:
                         route.abort("blockedbyclient")
                     except Exception:
                         pass
                     return
+
+                # Exclude static scripts and stylesheets from exhausting the dynamic request budget
+                is_static_asset = res_type in {"script", "stylesheet"} or any(
+                    ext in req_url.lower() for ext in [".js", ".mjs", ".css"]
+                )
 
                 # Allow internal browser schemes
                 parsed_req = urlparse(req_url)
@@ -157,16 +162,16 @@ class BrowserClient:
                         pass
                     return
 
-                # Enforce request budget
-                if max_requests is not None and requests_made >= max_requests:
-                    errors.append(f"Browser request budget exhausted ({max_requests})")
-                    try:
-                        route.abort("blockedbyclient")
-                    except Exception:
-                        pass
-                    return
-
-                requests_made += 1
+                # Enforce request budget only on active navigation/API/XHR/fetch data requests, not static bundle assets
+                if not is_static_asset:
+                    if max_requests is not None and requests_made >= max_requests:
+                        errors.append(f"Browser request budget exhausted ({max_requests})")
+                        try:
+                            route.abort("blockedbyclient")
+                        except Exception:
+                            pass
+                        return
+                    requests_made += 1
                 try:
                     route.continue_()
                 except Exception:

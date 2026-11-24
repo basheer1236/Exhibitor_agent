@@ -262,3 +262,62 @@ def test_extract_detail_fields_card_column_layout():
     assert fields["booth"] == "A122"
     assert "total water solutions" in fields["description"]
 
+
+def test_discover_detail_urls_and_enrich_javascript_remote_modal():
+    """Verify JS modal link discovery and detail enrichment for platforms like ASP.events."""
+    from app.extraction.html_records import extract_html_records
+
+    list_html = """
+    <html>
+    <body>
+        <form>
+            <ul>
+                <li><input name="categories" value="1"/><span class="title">3D Laser Surface Texturing (3)</span></li>
+                <li><input name="categories" value="2"/><span class="title">Automated Systems (25)</span></li>
+            </ul>
+        </form>
+        <ul class="exhibitors">
+            <li class="m-exhibitors-list__items__item">
+                <a class="title-link" href="javascript:openRemoteModal('exhibitors/aarti-steel-international-limited-1','ajax',{},false,'',{});">
+                    AARTI STEEL INTERNATIONAL LIMITED
+                </a>
+                <div class="stand">Stand: C239</div>
+            </li>
+            <li class="m-exhibitors-list__items__item">
+                <a class="title-link" href="javascript:openRemoteModal('exhibitors/4jet-technologies-gmbh','ajax',{},false,'',{});">
+                    4JET Technologies GmbH
+                </a>
+                <div class="stand">Stand: 5040</div>
+            </li>
+        </ul>
+    </body>
+    </html>
+    """
+    records = extract_html_records(list_html, "https://tiretechnology-expo.com/exhibitor-list")
+    assert len(records) == 2
+    rec = next(r for r in records if "AARTI" in r.company_name)
+    assert rec.company_name == "AARTI STEEL INTERNATIONAL LIMITED"
+    assert rec.booth == "C239"
+    assert rec.detail_url == "https://tiretechnology-expo.com/exhibitors/aarti-steel-international-limited-1"
+
+    detail_html = """
+    <html>
+    <body>
+        <h1>AARTI STEEL INTERNATIONAL LIMITED</h1>
+        <div class="m-exhibitor-entry__item__header__infos__stand">
+            Hall: 20
+            Stand: C239
+        </div>
+        <a class="btn" href="https://www.aartisteelsltd.com">Visit website</a>
+        <div class="panel--becomepartnersponsor">
+            <p>Become a Sponsor and unlock unique commercial opportunities.</p>
+        </div>
+    </body>
+    </html>
+    """
+    fields = extract_detail_fields(detail_html, rec.detail_url)
+    assert fields["website"] == "https://www.aartisteelsltd.com"
+    assert fields["hall"] == "20"
+    assert fields["booth"] == "C239"
+    assert fields["description"] is None  # Sponsor boilerplate rejected
+

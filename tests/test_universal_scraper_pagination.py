@@ -50,6 +50,8 @@ def setup_mocks(monkeypatch, fetch_count):
 
     monkeypatch.setattr("app.discovery.site.fetch_url", mock_fetch_url)
     monkeypatch.setattr("app.agents.universal_scraper.fetch_url", mock_fetch_url)
+    monkeypatch.setattr("app.agents.universal_scraper.enrich_records", lambda records, budget: records)
+    monkeypatch.setattr("app.agents.workflow_coordinator.enrich_records", lambda records, budget: records)
 
     def mock_requests_get(url, *args, **kwargs):
         fetch_count["pages"] += 1
@@ -61,6 +63,8 @@ def setup_mocks(monkeypatch, fetch_count):
             return MockResponse(HTML_PAGE_EMPTY)
             
     monkeypatch.setattr("app.extraction.pagination_executor.requests.get", mock_requests_get)
+    monkeypatch.setattr("app.agents.universal_scraper.enrich_records", lambda records, budget: records)
+    monkeypatch.setattr("app.agents.workflow_coordinator.enrich_records", lambda records, budget: records)
 
 
 def test_pagination_multiple_pages_and_dedup(monkeypatch):
@@ -141,6 +145,8 @@ def test_root_page_only(monkeypatch):
 
     monkeypatch.setattr("app.discovery.site.fetch_url", mock_fetch_url)
     monkeypatch.setattr("app.agents.universal_scraper.fetch_url", mock_fetch_url)
+    monkeypatch.setattr("app.agents.universal_scraper.enrich_records", lambda records, budget: records)
+    monkeypatch.setattr("app.agents.workflow_coordinator.enrich_records", lambda records, budget: records)
 
     result = scrape("https://example.com/exhibitors")
     

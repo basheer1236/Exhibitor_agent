@@ -12,6 +12,10 @@ COMMON_COLLECTION_KEYS = [
     "records",
     "exhibitors",
     "companies",
+    "value",
+    "exhibitor",
+    "exhibitorslist",
+    "list",
 ]
 
 

@@ -200,3 +200,53 @@ def test_normalize_record_country_inference():
         )
     )
     assert rec2.country == "Italy"
+
+
+def test_cphi_swapcard_directory_with_eventslug():
+    url = "https://visitor.cphieventplanner.com/event/cphi-milan-2026/exhibitors/RXZlbnRWaWV3XzEyNzIwOTk="
+    budget = ScrapeBudget(max_records=2, max_pages=1)
+    from datetime import datetime, timezone
+    result = ScrapeResult(source_url=url, final_url=url, started_at=datetime.now(timezone.utc))
+
+    mock_profile = type("Profile", (), {
+        "url": url,
+        "initial_content": """<html><head></head><body></body></html>"""
+    })()
+
+    mock_resp_data = {
+        "data": {
+            "view": {
+                "exhibitors": {
+                    "totalCount": 3016,
+                    "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
+                    "nodes": [
+                        {
+                            "_id": "Ex_CPHI_1",
+                            "name": "AbbVie Contract Manufacturing",
+                            "type": "Featured Exhibitors",
+                            "websiteUrl": "https://www.abbviecontractmfg.com",
+                            "address": {"country": "United States"},
+                            "withEvent": {"booths": [{"name": "10C17"}]}
+                        }
+                    ]
+                }
+            }
+        }
+    }
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = mock_resp_data
+
+    with patch("app.agents.universal_scraper.fetch_url", return_value=mock_resp) as mock_fetch:
+        success = _scrape_swapcard_directory(url, mock_profile, result, budget)
+        query_sent = mock_fetch.call_args[1]["json"]["query"]
+        assert 'withEvent(eventSlug: "cphi-milan-2026")' in query_sent
+
+    assert success is True
+    assert result.strategy == "GRAPHQL_API"
+    assert len(result.records) == 1
+    assert result.records[0].company_name == "AbbVie Contract Manufacturing"
+    assert result.records[0].booth == "10C17"
+    assert result.records[0].category == ["Featured Exhibitors"]
+

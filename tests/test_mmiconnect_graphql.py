@@ -126,3 +126,93 @@ def test_mmi_graphql_evaluation():
     assert eval_result["records"][0].company_name == "AERZEN MACHINES INDIA PVT. LTD."
     assert eval_result["records"][0].booth == "J021"
     assert eval_result["records"][0].hall == "6"
+
+
+def test_ui_theme_settings_words_blacklisted():
+    for word in [
+        "LIGHT", "DARK", "ORIENTATION", "POSITION", "VERTICAL", "HORIZONTAL", "LAYOUT", "THEME"
+    ]:
+        assert not _is_valid_company_name(word)
+        assert not _is_valid_company_name(word.lower())
+
+
+def test_api_record_mapper_unwraps_customer_and_stall():
+    from app.extraction.api_mapper import APIRecordMapper
+    mapper = APIRecordMapper(source_url="https://mmiconnect.in/graphql", is_verified_api=True)
+    raw = {
+        "customer": {
+            "id": 1247616,
+            "companyName": "BOMROBOT Intelligent Equipment (Xuzhou) Co.,Ltd.",
+            "country": "China",
+            "city": "Xuzhou",
+            "website": "https://sibomindustry.com",
+            "userId": "9e52b718-318f-4d3b-a1d8-b6b14088c087",
+            "showId": 108,
+            "exhibitorDetail": {
+                "boothNo": "E12",
+                "hallNo": "H7"
+            }
+        }
+    }
+    rec = mapper.map_record(raw)
+    assert rec is not None
+    assert rec.company_name.value == "BOMROBOT Intelligent Equipment (Xuzhou) Co.,Ltd."
+    assert rec.booth.value == "E12"
+    assert rec.hall.value == "H7"
+    assert rec.city.value == "Xuzhou"
+    assert rec.country.value == "China"
+    assert rec.website.value == "https://sibomindustry.com"
+
+
+def test_scrape_mmiconnect_directory_execution(monkeypatch):
+    from unittest.mock import MagicMock
+    from datetime import datetime, timezone
+    from app.agents.universal_scraper import _scrape_mmiconnect_directory
+    from app.models.scrape_result import ScrapeResult
+    from app.models.scrape_budget import ScrapeBudget
+
+    mock_resp = MagicMock()
+    mock_resp.json.return_value = {
+        "data": {
+            "catalogueQueries": {
+                "exhibitorsWithWishListGroup": {
+                    "totalCount": 1,
+                    "exhibitors": [
+                        {
+                            "customer": {
+                                "id": 1247616,
+                                "companyName": "BOMROBOT Intelligent Equipment (Xuzhou) Co.,Ltd.",
+                                "country": "China",
+                                "city": "Xuzhou",
+                                "website": "https://sibomindustry.com",
+                                "userId": "9e52b718-318f-4d3b-a1d8-b6b14088c087",
+                                "showId": 108,
+                                "exhibitorDetail": {
+                                    "boothNo": "E12",
+                                    "hallNo": "H7"
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        }
+    }
+
+    monkeypatch.setattr("app.agents.universal_scraper.fetch_url", lambda *args, **kwargs: mock_resp)
+
+    url = "https://mmiconnect.in/app/catalogue/exhibitors/bci2026?first=1000"
+    result = ScrapeResult(source_url=url, started_at=datetime.now(timezone.utc))
+    budget = ScrapeBudget(max_records=50)
+
+    success = _scrape_mmiconnect_directory(url, None, result, budget)
+    assert success is True
+    assert len(result.records) == 1
+    r = result.records[0]
+    assert r.company_name == "BOMROBOT Intelligent Equipment (Xuzhou) Co.,Ltd."
+    assert r.booth == "E12"
+    assert r.hall == "H7"
+    assert r.city == "Xuzhou"
+    assert r.country == "China"
+    assert r.website == "https://sibomindustry.com"
+    assert r.detail_url == "https://mmiconnect.in/app/catalogue/exhibitor-detail/bci2026/108/9e52b718-318f-4d3b-a1d8-b6b14088c087"

@@ -128,6 +128,23 @@ def discover_site(url: str) -> SiteProfile:
     )
 
     # -----------------------------------------
+    # 7b. NESTED IFRAME API DETECTION
+    # -----------------------------------------
+    if profile.has_iframe and profile.iframe_urls:
+        for ifr_url in profile.iframe_urls[:2]:
+            try:
+                ifr_resp = fetch_url(ifr_url)
+                ifr_html = ifr_resp.get("content", "") if isinstance(ifr_resp, dict) else getattr(ifr_resp, "content", "")
+                if ifr_html:
+                    ifr_apis = find_api_candidates(ifr_html, ifr_url)
+                    for api_u in ifr_apis:
+                        if not any(c.url == api_u for c in profile.api_candidates):
+                            profile.api_candidates.append(ApiCandidate(url=api_u))
+            except Exception:
+                pass
+        profile.has_api_candidates = len(profile.api_candidates) > 0
+
+    # -----------------------------------------
     # 8. PAGINATION DETECTION
     # -----------------------------------------
     #

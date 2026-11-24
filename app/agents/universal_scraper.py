@@ -28,12 +28,24 @@ from app.extraction.detail_enricher import (
     enrich_records,
     clean_global_organizer_contacts,
 )
+from app.discovery.site import discover_site
+from app.discovery.api_surface import APISurfaceScanner
+from app.discovery.api_verifier import CollectionVerifier
+from app.discovery.api_detail_prober import APIDetailProber
+from app.extraction.api_pagination_adaptive import AdaptiveAPIPaginator
+from app.extraction.api_mapper import APIRecordMapper
+from app.extraction.reconciliation import ReconciliationEngine
 from app.quality import evaluate_extraction_quality
 
 from app.models.scrape_result import ScrapeResult
 from app.models.scrape_budget import ScrapeBudget
 from app.browser import BrowserClient
-from app.extraction.normalizer import normalize_company_name, normalize_record
+from app.extraction.normalizer import (
+    normalize_company_name,
+    normalize_record,
+    normalize_website,
+    normalize_string,
+)
 from app.models.exhibitor import ExhibitorRecord
 from urllib.parse import urlparse
 from bs4 import BeautifulSoup
@@ -108,6 +120,8 @@ def _paginate_html(
                 fetch_kwargs["total_pages"] = total_pages
             if step > 1:
                 fetch_kwargs["step"] = step
+            if signal.get("additional_query_params"):
+                fetch_kwargs["additional_query_params"] = signal["additional_query_params"]
             consecutive_duplicate_pages = 0
             for page_dict in fetch_pages(
                 profile.url, 
@@ -123,6 +137,9 @@ def _paginate_html(
                 
                 if not page_records:
                     break
+
+                if page_dict.get("content"):
+                    associate_detail_urls(page_records, page_dict["content"], page_dict["url"])
 
                 result.requests_made += 1
                 result.pages_scraped += 1
@@ -282,7 +299,17 @@ def _execute_browser_strategy(
     # 2. If no valid exhibitor API was intercepted, extract from hydrated HTML
     if not api_records_extracted:
         rendered_html = render_result.rendered_html
-        records = extract_html_records(rendered_html, render_result.final_url)
+        is_detail_target = bool(
+            re.search(r"/(?:exhibitor|company|profile)/[A-Za-z0-9_=-]+", url, re.I)
+            or re.search(r"(?:exhibitor-details?|company-details?|profile-details?)\.[a-z]+", url, re.I)
+            or "exhid=" in url.lower()
+            or "exhibitorid=" in url.lower()
+        )
+        if is_detail_target:
+            single_r = _extract_generic_single_exhibitor(rendered_html, render_result.final_url or url)
+            records = [single_r] if single_r else []
+        else:
+            records = extract_html_records(rendered_html, render_result.final_url)
 
         if records:
             remaining = budget.max_records - len(result.records)
@@ -351,6 +378,8 @@ def _execute_browser_strategy(
                         fetch_kwargs["total_pages"] = total_pages
                     if step > 1:
                         fetch_kwargs["step"] = step
+                    if signal.get("additional_query_params"):
+                        fetch_kwargs["additional_query_params"] = signal["additional_query_params"]
                     for page_dict in fetch_pages(
                         render_result.final_url,
                         parameter,
@@ -365,6 +394,9 @@ def _execute_browser_strategy(
                         if not page_records:
                             break
 
+                        if page_dict.get("content"):
+                            associate_detail_urls(page_records, page_dict["content"], page_dict["url"])
+
                         new_records = _collect_new_records(page_records, result.records)
                         if not new_records and page_records:
                             # Stalled or duplicate pagination: stop immediately
@@ -376,6 +408,16 @@ def _execute_browser_strategy(
                         result.records.extend(new_records[:rem])
                         result.pages_scraped += 1
                         result.requests_made += 1
+
+                        from app.core.progress import progress_tracker
+                        progress_tracker.update(
+                            phase="PAGINATION",
+                            message=f"Scraped page {result.pages_scraped} ({len(result.records)} exhibitors found)",
+                            percent=20 + min(35, result.pages_scraped * 3),
+                            pages_scraped=result.pages_scraped,
+                            records_found=len(result.records),
+                            log_entry=f"Page {result.pages_scraped}: +{len(new_records)} exhibitors (Total: {len(result.records)})",
+                        )
                         if len(result.records) >= budget.max_records:
                             break
                         if result.pages_scraped >= budget.max_pages:
@@ -465,22 +507,210 @@ def _extract_swapcard_single_exhibitor(html: str, url: str) -> Optional[Exhibito
     )
 
 
+def _extract_generic_single_exhibitor(
+    html: str,
+    url: str,
+    browser_client: Optional[BrowserClient] = None,
+    budget: Optional[ScrapeBudget] = None,
+) -> Optional[ExhibitorRecord]:
+    """
+    Extracts a single exhibitor from a standalone detail page (e.g. MapYourShow, ColdFusion .cfm, SPA).
+    Escalates to Playwright when dynamic hydration or AWS WAF / HTTP 202 is detected.
+    """
+    needs_browser = bool(
+        "exhibitor-details.cfm" in url.lower()
+        or "mapyourshow" in url.lower()
+        or "ces.tech" in url.lower()
+        or "<div id=\"root\"" in (html or "").lower()
+        or "<div id=\"__next\"" in (html or "").lower()
+        or (not html or len(html) < 2000)
+        or ("Company Information" in (html or "") and "dspace.com" not in (html or ""))
+    )
+
+    rendered_html = html
+    if needs_browser:
+        if browser_client is None:
+            browser_client = BrowserClient()
+        try:
+            render_res = browser_client.render(url, budget=budget)
+            if render_res and render_res.rendered_html:
+                rendered_html = render_res.rendered_html
+        except Exception:
+            pass
+
+    if not rendered_html:
+        return None
+
+    soup = BeautifulSoup(rendered_html, "html.parser")
+
+    # 1. Company Name
+    company_name = None
+    h1 = soup.find("h1")
+    if h1:
+        h1_text = h1.get_text(" ", strip=True)
+        if _is_valid_company_name(h1_text):
+            company_name = h1_text
+    if not company_name and soup.title:
+        title_text = soup.title.get_text(" ", strip=True)
+        for sep in ["|", "–", "—", "-"]:
+            if sep in title_text:
+                parts = [p.strip() for p in title_text.split(sep)]
+                cand = parts[-1] if not any(c in parts[-1].lower() for c in ["ces", "expo", "exhibitor", "fair", "show"]) else parts[0]
+                if _is_valid_company_name(cand):
+                    company_name = cand
+                    break
+
+    if not company_name:
+        for el in soup.find_all(class_=re.compile(r"exhibitor-name|company-name|profile-title", re.I)):
+            txt = el.get_text(" ", strip=True)
+            if _is_valid_company_name(txt):
+                company_name = txt
+                break
+
+    if not company_name:
+        return None
+
+    # 2. Booth and Hall
+    booth = None
+    hall = None
+    content_text = soup.get_text(" ", strip=True)
+
+    m_mys = re.search(r"(?:Booth\s*Locations?|Booths?)\s*[:\-–]?\s*(?:([A-Za-z0-9,\s]+?)\s*[—\-–]\s*([A-Za-z0-9\-]+))", content_text, re.I)
+    if m_mys:
+        hall = re.sub(r"(?i)^Booths?\s*", "", m_mys.group(1)).strip()
+        hall = re.sub(r"(?i)^Booth\s*Locations?\s*", "", hall).strip()
+        booth = m_mys.group(2).strip()
+
+    if not booth:
+        m_dash = re.search(r"([A-Za-z0-9\s,]{3,30}?)\s*[—\-–]\s*(\d{3,6}[A-Za-z0-9\-]*)", content_text)
+        if m_dash:
+            hall_cand = m_dash.group(1).strip()
+            if any(k in hall_cand.lower() for k in ["hall", "building", "pavilion", "center", "centre", "lvcc"]):
+                hall = hall_cand
+                booth = m_dash.group(2).strip()
+
+    if not booth:
+        bm = BOOTH_REGEX.search(content_text)
+        if bm:
+            booth = bm.group(1).strip()
+    if not hall:
+        hm = HALL_REGEX.search(content_text)
+        if hm:
+            hall = hm.group(1).strip()
+
+    # 3. Description
+    description = None
+    about_h2 = None
+    for h in soup.find_all(["h2", "h3", "h4"]):
+        h_t = h.get_text(" ", strip=True).lower()
+        if any(k in h_t for k in ["about", "overview", "profile", "description"]):
+            about_h2 = h
+            break
+    if about_h2 and about_h2.parent:
+        paras = [p.get_text(" ", strip=True) for p in about_h2.parent.find_all("p")]
+        if paras:
+            description = " ".join(paras)
+        else:
+            txt_after = about_h2.parent.get_text(" ", strip=True).replace(about_h2.get_text(strip=True), "").strip()
+            if len(txt_after) > 20:
+                description = txt_after
+
+    # 4. Product Categories
+    categories = []
+    cat_h = None
+    for h in soup.find_all(["h2", "h3", "h4"]):
+        if any(k in h.get_text(" ", strip=True).lower() for k in ["categor", "product"]):
+            cat_h = h
+            break
+    if cat_h and cat_h.parent:
+        for a in cat_h.parent.find_all(["a", "li", "span"]):
+            t = a.get_text(" ", strip=True)
+            if t and t not in categories and len(t) <= 60 and not any(ign in t.lower() for ign in ["category", "categories", "product", "products"]):
+                categories.append(t)
+
+    # 5. Website, Address, City, Country from Company Info section
+    website = None
+    address = None
+    city = None
+    state = None
+    country = None
+
+    parsed_url = urlparse(url)
+    dir_host = parsed_url.netloc.lower()
+    root_domain = ".".join(dir_host.split(".")[-2:]) if "." in dir_host else dir_host
+
+    info_h = None
+    for h in soup.find_all(["h2", "h3", "h4"]):
+        if any(k in h.get_text(" ", strip=True).lower() for k in ["company information", "contact information", "location", "address"]):
+            info_h = h
+            break
+    if info_h and info_h.parent:
+        lines = [line.strip() for line in info_h.parent.stripped_strings if line.strip() != info_h.get_text(strip=True)]
+        for line in lines:
+            line_clean = line.strip()
+            if (
+                (line_clean.startswith("http") or any(dom in line_clean.lower() for dom in [".com", ".org", ".net", ".de", ".io", ".tech", ".co", ".uk"]))
+                and not any(ign in line_clean.lower() for ign in [root_domain, "mapyourshow", "facebook", "twitter", "linkedin", "instagram", "youtube"])
+            ):
+                if not website:
+                    website = line_clean if line_clean.startswith("http") else f"https://{line_clean}"
+            elif any(c.lower() in ["germany", "united states", "usa", "france", "italy", "japan", "china", "india", "uk", "canada", "korea"] for c in [line_clean]):
+                country = line_clean
+            elif re.match(r"^\d{4,6}$", line_clean):
+                pass
+            elif not address and len(line_clean) >= 3:
+                address = line_clean
+            elif not city and len(line_clean) >= 3:
+                city = line_clean
+
+    # Fallback for website from external links
+    if not website:
+        for a in soup.find_all("a", href=True):
+            href = a["href"].strip()
+            if href.startswith("http"):
+                parsed_href = urlparse(href)
+                h_host = parsed_href.netloc.lower()
+                if root_domain not in h_host and not any(ign in h_host for ign in ["mapyourshow", "facebook", "twitter", "linkedin", "instagram", "youtube", "apple.com", "google.com"]):
+                    website = href
+                    break
+
+    return normalize_record(
+        ExhibitorRecord(
+            company_name=company_name,
+            website=website,
+            description=description,
+            address=address,
+            city=city,
+            state=state,
+            country=country,
+            booth=booth,
+            hall=hall,
+            category=categories,
+            detail_url=url,
+            source_url=url,
+            confidence=0.98,
+        )
+    )
+
+
 def _scrape_swapcard_directory(
     url: str,
     profile,
     result: ScrapeResult,
     budget: ScrapeBudget,
 ) -> bool:
-    m_view = re.search(r"/event/([^/]+)/exhibitors/([A-Za-z0-9_=-]+)", url)
-    if not m_view:
-        return False
-    event_slug = m_view.group(1)
-    view_id = m_view.group(2)
 
-    parsed_url = urlparse(url)
-    base_origin = f"{parsed_url.scheme}://{parsed_url.netloc}"
+    m_view = re.search(r"/exhibitors/([A-Za-z0-9_=-]+)", url)
+    view_id = m_view.group(1) if m_view else None
+    if not view_id:
+        return False
+
+    parsed_u = urlparse(url)
+    base_origin = f"{parsed_u.scheme}://{parsed_u.netloc}"
 
     event_id = None
+    slug_match = re.search(r"/event/([^/]+)/", url)
+    event_slug = slug_match.group(1) if slug_match else None
     if profile and profile.initial_content:
         soup = BeautifulSoup(profile.initial_content, "html.parser")
         next_el = soup.find("script", id="__NEXT_DATA__")
@@ -500,7 +730,15 @@ def _scrape_swapcard_directory(
                 pass
 
     graphql_url = "https://api.swapcard.com/graphql"
-    with_event_sub = f'(eventId: "{event_id}")' if event_id else ""
+    if event_slug:
+        with_event_sub = f'(eventSlug: "{event_slug}")'
+    elif event_id:
+        with_event_sub = f'(eventId: "{event_id}")'
+    else:
+        with_event_sub = ""
+
+    with_event_field = f"withEvent{with_event_sub} {{ booths {{ name }} }}" if with_event_sub else ""
+
     q = f"""
     query GetSwapcardExhibitors($viewId: ID!, $endCursor: String) {{
       view: Core_eventExhibitorListView(viewId: $viewId) {{
@@ -529,11 +767,7 @@ def _scrape_swapcard_directory(
             phoneNumbers {{
               number
             }}
-            withEvent{with_event_sub} {{
-              booths {{
-                name
-              }}
-            }}
+            {with_event_field}
           }}
         }}
       }}
@@ -542,6 +776,7 @@ def _scrape_swapcard_directory(
 
     end_cursor = None
     pages_scraped = 0
+    seen_cursors = set()
 
     while len(result.records) < budget.max_records and result.requests_made < budget.max_requests and pages_scraped < budget.max_pages:
         try:
@@ -571,11 +806,15 @@ def _scrape_swapcard_directory(
             if not nodes:
                 break
 
+            valid_nodes_count = 0
             for node in nodes:
+                if not node or not isinstance(node, dict):
+                    continue
                 c_name = node.get("name")
                 if not c_name:
                     continue
 
+                valid_nodes_count += 1
                 exh_id = node.get("_id")
                 detail_url = f"{base_origin}/event/{event_slug}/exhibitor/{exh_id}" if exh_id else None
 
@@ -593,6 +832,9 @@ def _scrape_swapcard_directory(
                 booths_list = [b["name"] for b in node.get("withEvent", {}).get("booths", []) if isinstance(b, dict) and b.get("name")]
                 booth_str = ", ".join(booths_list) if booths_list else None
 
+                type_val = node.get("type")
+                categories_list = [type_val] if type_val else []
+
                 rec = normalize_record(
                     ExhibitorRecord(
                         exhibitor_id=exh_id,
@@ -607,6 +849,7 @@ def _scrape_swapcard_directory(
                         state=state,
                         country=country,
                         booth=booth_str,
+                        category=categories_list,
                         detail_url=detail_url,
                         source_url=url,
                         confidence=0.95,
@@ -616,12 +859,16 @@ def _scrape_swapcard_directory(
                 if len(result.records) >= budget.max_records:
                     break
 
+            if valid_nodes_count == 0:
+                break
+
             page_info = exhibitors_conn.get("pageInfo", {})
             has_next = page_info.get("hasNextPage")
             end_cursor = page_info.get("endCursor")
 
-            if not has_next or not end_cursor:
+            if not has_next or not end_cursor or end_cursor in seen_cursors:
                 break
+            seen_cursors.add(end_cursor)
 
         except Exception as exc:
             result.errors.append(f"Swapcard GraphQL error: {exc}")
@@ -632,10 +879,227 @@ def _scrape_swapcard_directory(
         result.strategy = "GRAPHQL_API"
         result.success = True
         return True
-    return False
-
-
-def scrape(
+    return False
+
+
+def _scrape_mmiconnect_directory(
+    url: str,
+    profile,
+    result: ScrapeResult,
+    budget: ScrapeBudget,
+) -> bool:
+    """
+    Extracts exhibitor records from mmiconnect.in catalogue SPA via public GraphQL endpoint.
+    Retrieves full customer metadata, booth, hall, website, and contact fields.
+    """
+    m_group = re.search(r"/catalogue/(?:exhibitors|home|products)/([^/?#]+)", url, re.IGNORECASE)
+    if not m_group:
+        return False
+    group = m_group.group(1)
+
+    parsed_url = urlparse(url)
+    base_origin = f"{parsed_url.scheme}://{parsed_url.netloc}"
+    graphql_url = f"{base_origin}/graphql"
+
+    q = """
+    query GetExhibitors($group: String!, $first: Int) {
+      catalogueQueries {
+        exhibitorsWithWishListGroup(group: $group, first: $first) {
+          totalCount
+          exhibitors {
+            customer {
+              id
+              companyName
+              companyProfile
+              website
+              emailAddress
+              telephoneNo
+              mobileNo
+              country
+              city
+              state
+              address1
+              address2
+              postalCode
+              userId
+              showId
+              facebookLink
+              linkedinLink
+              twitterLink
+              instaLink
+              youtubeLink
+              exhibitorDetail {
+                boothNo
+                hallNo
+              }
+              stall {
+                id
+                name
+                hallNo
+              }
+            }
+          }
+        }
+      }
+    }
+    """
+
+    try:
+        limit = min(getattr(budget, "max_records", 2000), 2000)
+        resp = fetch_url(
+            graphql_url,
+            method="POST",
+            json={"query": q, "variables": {"group": group, "first": limit}},
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0",
+            },
+            timeout=budget.timeout_seconds if budget else 30.0,
+        )
+        result.requests_made += 1
+        data = resp.json() if hasattr(resp, "json") else resp.get("json", {})
+        cat_queries = data.get("data", {}).get("catalogueQueries", {})
+        wishlist_group = cat_queries.get("exhibitorsWithWishListGroup", {})
+        exhibitors = wishlist_group.get("exhibitors", [])
+
+        if not exhibitors:
+            return False
+
+        for item in exhibitors:
+            c = item.get("customer") or {}
+            raw_name = c.get("companyName")
+            if not raw_name:
+                continue
+            clean_name = normalize_company_name(raw_name)
+            if not clean_name:
+                continue
+
+            ed = c.get("exhibitorDetail") or {}
+            stall = c.get("stall") or {}
+
+            booth = (stall.get("name") if stall else None) or ed.get("boothNo")
+            hall = (stall.get("hallNo") if stall else None) or ed.get("hallNo")
+
+            raw_web = c.get("website")
+            website = normalize_website(raw_web) if raw_web else None
+
+            email = c.get("emailAddress")
+            if email and email.lower().strip() in {"hidden", "null", "none"}:
+                email = None
+
+            phone = c.get("telephoneNo") or c.get("mobileNo")
+            if phone and str(phone).lower().strip() in {"hidden", "null", "none"}:
+                phone = None
+
+            city = c.get("city")
+            state = c.get("state")
+            country = c.get("country")
+
+            addr_parts = [
+                str(p).strip()
+                for p in [c.get("address1"), c.get("address2"), city, state, c.get("postalCode"), country]
+                if p and str(p).strip() and str(p).lower().strip() not in {"null", "none", "hidden"}
+            ]
+            address = ", ".join(dict.fromkeys(addr_parts)) if addr_parts else None
+
+            raw_prof = c.get("companyProfile")
+            description = None
+            if raw_prof:
+                clean_prof = BeautifulSoup(raw_prof, "html.parser").get_text(" ", strip=True)
+                if clean_prof and clean_prof.lower() not in {"null", "none"}:
+                    description = normalize_string(clean_prof)
+
+            user_id = c.get("userId")
+            show_id = c.get("showId")
+            detail_url = None
+            if user_id and show_id:
+                detail_url = f"{base_origin}/app/catalogue/exhibitor-detail/{group}/{show_id}/{user_id}"
+
+            record = ExhibitorRecord(
+                company_name=clean_name,
+                description=description,
+                website=website,
+                email=email,
+                phone=str(phone) if phone else None,
+                address=address,
+                city=city,
+                state=state,
+                country=country,
+                booth=str(booth) if booth else None,
+                hall=str(hall) if hall else None,
+                detail_url=detail_url,
+                source_url=url,
+                confidence=0.98,
+            )
+            result.records.append(record)
+            if len(result.records) >= budget.max_records:
+                break
+
+        result.pages_scraped = 1
+        result.strategy = "GRAPHQL_API"
+        result.success = len(result.records) > 0
+        return result.success
+    except Exception as exc:
+        result.errors.append(f"MMIConnect GraphQL extraction failed: {exc}")
+        return False
+
+
+def scrape(
+    url: str,
+    browser_client: Optional[BrowserClient] = None,
+    budget: Optional[ScrapeBudget] = None,
+    job_id: Optional[str] = None,
+) -> ScrapeResult:
+    """
+    Unified public extraction entry point.
+    Delegates execution to WorkflowCoordinator across Phase 1 (Static) -> Phase 2 (API) ->
+    Phase 3 (Browser Exploration via M4.1+M4.2+M4.3) -> Phase 4 (Reconciliation).
+    Persists final processed records and rejection audit trail into PostgreSQL.
+    Strictly preserves legacy signature, ScrapeResult return type, and 19-field ExhibitorRecords.
+    """
+    import uuid
+    import logging
+    _logger = logging.getLogger(__name__)
+
+    if budget is None:
+        budget = ScrapeBudget()
+
+    from app.agents.workflow_coordinator import WorkflowCoordinator
+    coordinator = WorkflowCoordinator(
+        url=url,
+        budget=budget,
+        browser_client=browser_client,
+    )
+    result = coordinator.run()
+
+    # Assign persistent job identifier
+    effective_job_id = job_id or str(uuid.uuid4())
+    result.job_id = effective_job_id
+
+    # Persist scraping execution, master entities, and rejected audit trail
+    try:
+        from app.db.repository import ExhibitorPostgresRepository
+        repo = ExhibitorPostgresRepository()
+        persist_res = repo.persist_scrape_result(
+            result=result,
+            job_id=effective_job_id,
+            rejected_records=getattr(result, "rejected_records", None) or [],
+        )
+        result.db_inserted_count = persist_res.records_inserted
+        result.db_saved_count = persist_res.records_linked
+        result.db_updated_count = persist_res.records_updated
+        result.db_rejected_count = persist_res.records_rejected
+        result.db_status = persist_res.persistence_status
+        result.db_error = persist_res.error_details
+    except Exception as exc:
+        _logger.warning("Database persistence error for job %s: %s", effective_job_id, exc)
+        result.db_status = "FAILED"
+        result.db_error = str(exc)
+
+    return result
+
+
+def _legacy_scrape(
     url: str,
     browser_client: Optional[BrowserClient] = None,
     budget: Optional[ScrapeBudget] = None,
@@ -669,9 +1133,22 @@ def scrape(
         # 2. CHOOSE STRATEGY
         # -----------------------------------------
 
-        # Check if URL is a single Swapcard exhibitor detail page
-        if "/exhibitor/" in url.lower():
+        # Check if URL is a single exhibitor detail page
+        is_single_detail_page = bool(
+            re.search(r"/(?:exhibitor|company|profile)/[A-Za-z0-9_=-]+", url, re.I)
+            or re.search(r"(?:exhibitor-details?|company-details?|profile-details?)\.[a-z]+", url, re.I)
+            or "exhid=" in url.lower()
+            or "exhibitorid=" in url.lower()
+        )
+        if is_single_detail_page:
             single_rec = _extract_swapcard_single_exhibitor(profile.initial_content or "", url)
+            if not single_rec:
+                single_rec = _extract_generic_single_exhibitor(
+                    profile.initial_content or "",
+                    url,
+                    browser_client=browser_client,
+                    budget=budget,
+                )
             if single_rec:
                 result.records = [single_rec]
                 result.pages_scraped = 1
@@ -683,6 +1160,14 @@ def scrape(
         # Check if URL is a Swapcard exhibitor directory list view
         elif "/exhibitors/" in url.lower() and ("Core_EventExhibitorListView" in (profile.initial_content or "") or "swapcard" in url.lower() or "cphieventplanner" in url.lower()):
             if _scrape_swapcard_directory(url, profile, result, budget):
+                strategy = "GRAPHQL_API"
+                result.strategy = strategy
+                result.success = True
+            else:
+                strategy = choose_strategy(profile)
+        # Check if URL is mmiconnect exhibitor catalogue
+        elif "mmiconnect" in url.lower() and "/catalogue/" in url.lower():
+            if _scrape_mmiconnect_directory(url, profile, result, budget):
                 strategy = "GRAPHQL_API"
                 result.strategy = strategy
                 result.success = True
@@ -1028,6 +1513,8 @@ def scrape(
                                         fetch_kwargs["path_pattern"] = path_pattern
                                     if total_pages is not None:
                                         fetch_kwargs["total_pages"] = total_pages
+                                    if signal.get("additional_query_params"):
+                                        fetch_kwargs["additional_query_params"] = signal["additional_query_params"]
                                     for page_dict in fetch_pages(
                                         final_url,
                                         parameter,
@@ -1042,6 +1529,9 @@ def scrape(
                                         if not page_records:
                                             break
 
+                                        if page_dict.get("content"):
+                                            associate_detail_urls(page_records, page_dict["content"], page_dict["url"])
+
                                         new_records = _collect_new_records(page_records, result.records)
                                         if not new_records and page_records:
                                             # Stalled or duplicate pagination: stop immediately
@@ -1055,6 +1545,14 @@ def scrape(
                                         result.requests_made += 1
                                         if len(result.records) >= budget.max_records:
                                             break
+                        elif should_use_browser(profile, result) or "/_next/" in content.lower() or "/static/chunks/" in content.lower() or 'id="__next"' in content.lower():
+                            _execute_browser_strategy(
+                                final_url,
+                                profile,
+                                result,
+                                budget,
+                                browser_client,
+                            )
 
         elif strategy == "BROWSER":
 
@@ -1065,6 +1563,10 @@ def scrape(
                 budget,
                 browser_client,
             )
+
+        elif strategy in {"GRAPHQL_API", "DETAIL_PAGE"}:
+            # Already executed by specialized directory or detail page handlers
+            pass
 
         else:
 

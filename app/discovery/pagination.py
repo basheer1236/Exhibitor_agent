@@ -6,9 +6,13 @@ from urllib.parse import urlparse, parse_qs
 
 PAGINATION_PARAMETERS = [
     "page",
+    "pagenum",
+    "paged",
     "p",
     "pageNumber",
     "pageIndex",
+    "page_no",
+    "pg",
     "offset",
     "start",
 ]
@@ -76,11 +80,19 @@ def detect_pagination(
                 vals = link_query_params[parameter]
                 # Pagination parameter value must be numeric
                 if any(v.isdigit() for v in vals):
-                    signals.append({
+                    additional_query_params = {
+                        key: values[0]
+                        for key, values in link_query_params.items()
+                        if key != parameter and values
+                    }
+                    signal = {
                         "type": "link_parameter",
                         "parameter": parameter,
                         "url": link
-                    })
+                    }
+                    if additional_query_params:
+                        signal["additional_query_params"] = additional_query_params
+                    signals.append(signal)
 
         # Check path-based pagination
         link_path = parsed_link.path
@@ -146,6 +158,69 @@ def detect_pagination(
                     "total_count": total_count,
                     "total_pages": total_pages,
                 })
+
+        # JetEngine exposes directory pagination in its embedded listing props,
+        # even when the pagination links are generated only after JavaScript runs.
+        max_pages_match = re.search(
+            r'["\']?max_num_pages["\']?\s*:\s*["\']?(\d+)',
+            html,
+            re.IGNORECASE,
+        )
+        if max_pages_match:
+            total_pages = int(max_pages_match.group(1))
+            found_posts_match = re.search(
+                r'["\']?found_posts["\']?\s*:\s*["\']?(\d+)',
+                html,
+                re.IGNORECASE,
+            )
+            total_count = int(found_posts_match.group(1)) if found_posts_match else None
+            parameter = "pagenum" if re.search(r"\bpagenum\b", html, re.IGNORECASE) else "page"
+            existing = next(
+                (signal for signal in signals if signal.get("parameter") == parameter),
+                None,
+            )
+            if existing:
+                existing["total_pages"] = total_pages
+                if total_count is not None:
+                    existing["total_count"] = total_count
+            else:
+                signal = {
+                    "type": "query_parameter",
+                    "parameter": parameter,
+                    "total_pages": total_pages,
+                    "total_count": total_count,
+                }
+                valid_params_match = re.search(
+                    r'valid_url_params["\']?\s*:\s*\[([^\]]*)\]',
+                    html,
+                    re.IGNORECASE,
+                )
+                if (
+                    parameter == "pagenum"
+                    and valid_params_match
+                    and re.search(r'["\']jsf["\']', valid_params_match.group(1))
+                    and re.search(r'["\']jet-engine["\']\s*:\s*\{', html, re.IGNORECASE)
+                ):
+                    signal["additional_query_params"] = {"jsf": "jet-engine"}
+                signals.append(signal)
+
+    param_max_pages: dict[str, int] = {}
+    for sig in signals:
+        if sig.get("type") == "link_parameter":
+            param = sig.get("parameter")
+            link_url = sig.get("url", "")
+            q = parse_qs(urlparse(link_url).query)
+            if param and param in q:
+                for v in q[param]:
+                    if v.isdigit():
+                        param_max_pages[param] = max(param_max_pages.get(param, 0), int(v))
+
+    for sig in signals:
+        if sig.get("type") == "link_parameter":
+            param = sig.get("parameter")
+            if param in param_max_pages and param_max_pages[param] > 1:
+                sig["max_page"] = param_max_pages[param]
+                sig["total_pages"] = param_max_pages[param]
 
     for pattern, items in path_pagination_groups.items():
         page_nums = [item[0] for item in items]

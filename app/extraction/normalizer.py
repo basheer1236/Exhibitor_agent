@@ -44,6 +44,10 @@ def normalize_company_name(name: Optional[str]) -> str:
         return ""
     # Strip accidental outer quotes
     cleaned = cleaned.strip("\"'`*")
+    # Clean trailing generic artifact words from image alt attributes (e.g. 'Company Name logo')
+    sub = re.sub(r'(?i)\s+(?:logo|image|icon)$', '', cleaned).strip()
+    if len(sub) >= 2:
+        cleaned = sub
     return cleaned
 
 
@@ -534,6 +538,7 @@ def normalize_api_record(
     company_name = _get_str_field(
         effective,
         [
+            "c",
             "company_name",
             "companyName",
             "company",
@@ -541,6 +546,7 @@ def normalize_api_record(
             "exhibitorName",
             "exhibitor",
             "name",
+            "n",
             "title",
         ],
     ) or "Unknown"
@@ -599,6 +605,8 @@ def normalize_api_record(
         base_src = source_url.split("?")[0]
         if "/api/" in base_src:
             detail_url = f"{base_src}?urn={urn_val}"
+        elif "ihexpo" in source_url.lower() or "eventstrat" in source_url.lower():
+            detail_url = f"https://event-ihe-2026-svc.eventstrat.ai/api/v1/public/pre-fair?urn={urn_val}"
 
     # Generate detail URL from slug/rewriteId if available
     rewrite_id = _get_str_field(effective, ["rewriteId", "rewrite_id", "slug"])
@@ -635,6 +643,7 @@ def normalize_api_record(
             "exhibitorTier",
             "exhibitor_tier",
             "hallTier",
+            "h",
         ],
     )
     booth = _get_str_field(
@@ -667,6 +676,7 @@ def normalize_api_record(
             "stands",
             "room_no",
             "room",
+            "s",
         ],
     )
 
@@ -718,7 +728,7 @@ def normalize_api_record(
     )
     website = _get_str_field(
         effective,
-        ["website", "webSite", "url", "link", "homepage", "href"],
+        ["website", "webSite", "url", "link", "homepage", "href", "w", "wd"],
     )
 
     if isinstance(addr_obj, dict):

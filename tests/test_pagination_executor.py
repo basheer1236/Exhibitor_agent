@@ -31,6 +31,17 @@ def test_build_page_url_without_existing_parameter():
     )
 
 
+def test_build_page_url_preserves_required_pagination_context():
+    result = build_page_url(
+        "https://example.com/exhibitors",
+        "pagenum",
+        2,
+        additional_query_params={"jsf": "jet-engine"},
+    )
+
+    assert result == "https://example.com/exhibitors?jsf=jet-engine&pagenum=2"
+
+
 def test_build_page_url_path_pattern():
     url = "https://hochiminhexport.com/exhibitor-directory/?utm_source=chatgpt.com"
     result = build_page_url(

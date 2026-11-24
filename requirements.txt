@@ -11,6 +11,10 @@ beautifulsoup4>=4.12.0
 pydantic>=2.0.0
 python-dotenv>=1.0.0
 
+# PostgreSQL Persistence
+psycopg[binary]>=3.1.18
+psycopg_pool>=3.2.0
+
 # Headless Browser Fallback (Playwright)
 playwright>=1.40.0
 

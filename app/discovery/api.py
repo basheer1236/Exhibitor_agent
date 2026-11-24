@@ -19,7 +19,9 @@ API_PATTERNS = [
     r"(?:exhibitor|company|vendor|directory|participant)listhandler",
     r"/wp-json/",
     r"/(?:custom)?api/",
-    r"exhi?bitor(?:s)?_?list",
+    r"exhi?bitor(?:s)?[-_]?(?:list|data|directory|search|catalog)",
+    r"[?&](?:embed_data|data_url|api_data|get_data|action)=[^&]+",
+    r"embed_data",
 ]
 
 UNRELATED_KEYWORDS = {
@@ -33,6 +35,7 @@ EXHIBITOR_KEYS = {
     "exhibitor", "exhibitor_name", "vendor", "partner", "member",
     "organization", "firm", "booth", "stand", "hall", "catalog",
     "customer", "client", "account", "interestedcustomer",
+    "c", "n", "s", "h", "w", "wd", "l", "stallcompanyname",
 }
 
 
@@ -111,6 +114,19 @@ def find_api_candidates(
             candidates.add(full_url)
 
     # --------------------------------------------------
+    # 3b. Find variables assigned to data/api URLs in scripts
+    # --------------------------------------------------
+    script_vars = re.findall(
+        r'(?i)(?:const|let|var)\s+(?:dataUrl|data_url|apiUrl|api_url|endpointUrl|endpoint_url|sourceUrl|source_url|exhibitorUrl|exhibitor_url)\s*=\s*[\x22\x27]([^\x22\x27]+)[\x22\x27]',
+        html,
+    )
+    for var_url in script_vars:
+        clean_var = var_url.strip()
+        if clean_var:
+            full_url = urljoin(base_url, clean_var)
+            candidates.add(full_url)
+
+    # --------------------------------------------------
     # 4. Find endpoints from data-config or data-component
     # --------------------------------------------------
     import json
@@ -159,6 +175,10 @@ def looks_like_api(url: str) -> bool:
 
     # Ignore WordPress core metadata endpoints (posts, pages, media, users, taxonomies, etc.)
     if re.search(r"/wp-json/wp/v2/(?:pages|posts|media|types|statuses|taxonomies|users|comments|themes|plugins)(?:/|\?|$)", url_lower):
+        return False
+
+    # Ignore generic WordPress root index or oembed endpoints that contain no exhibitor data
+    if clean_path.endswith("/wp-json") or clean_path.endswith("/wp-json/") or "/wp-json/oembed" in url_lower:
         return False
 
     return any(

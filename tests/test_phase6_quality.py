@@ -459,8 +459,17 @@ def test_browser_fallback_metadata(monkeypatch):
     assert result.strategy == "BROWSER_HTML"
 
 
-def test_execution_duration():
+def test_execution_duration(monkeypatch):
     """Duration in seconds is positive and recorded accurately."""
+    monkeypatch.setattr(
+        "app.discovery.site.fetch_url",
+        lambda url: {
+            "url": url,
+            "status_code": 200,
+            "headers": {"Content-Type": "text/html"},
+            "content": '<a href="https://example.com/exhibitors/1">Example Co</a>',
+        },
+    )
     result = scrape("https://example.com")
     assert isinstance(result.duration_seconds, float)
     assert result.duration_seconds >= 0.0

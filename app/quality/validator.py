@@ -81,7 +81,7 @@ def validate_record(record: ExhibitorRecord) -> tuple[bool, list[str]]:
         issues.append("Missing or empty company_name")
     elif len(name) < 2:
         issues.append(f"Company name too short: '{name}'")
-    elif name.lower() in {"unknown", "n/a", "none", "null"}:
+    elif name.lower() in {"unknown", "n/a", "none", "null", "collateral", "business cards", "view profile", "exhibitor tags"}:
         issues.append(f"Generic/placeholder company name: '{name}'")
     elif is_domain_or_url(name):
         issues.append(f"Company name appears to be a domain/URL rather than a business name: '{name}'")

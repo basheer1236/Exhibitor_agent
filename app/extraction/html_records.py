@@ -78,6 +78,8 @@ GLOBAL_LAYOUT_CLASS_KEYWORDS = [
     "tree-filter", "tree-filters", "tree-wrapper", "filtercontainer", "filter-container",
     "sidebar-filter", "filter-sidebar", "filter-panel", "filters-panel",
     "facet-panel", "facets-panel", "facet-sidebar", "aside__aside",
+    "dropdown-menu", "dropdown-item", "goog-te", "translate", "lang-selector",
+    "language-switcher", "language-selector", "lang-menu", "language-menu",
 ]
 
 
@@ -91,7 +93,7 @@ def _is_inside_global_layout(el) -> bool:
                 continue
             return True
         p_cls = " ".join(p.get("class", [])).lower()
-        if "row-offcanvas" in p_cls:
+        if "row-offcanvas" in p_cls or "mat-drawer-content" in p_cls or "mat-drawer-container" in p_cls or "sidenav-content" in p_cls or "sidenav-container" in p_cls:
             continue
         p_id = str(p.get("id", "")).lower()
         combined = f"{p_cls} {p_id}"
@@ -136,8 +138,11 @@ DISALLOWED_EXACT_NAMES = {
     "product categories on display", "visitor profile", "visitor categories",
     "event agenda", "special events", "terms & conditions", "terms and conditions",
     "privacy policy", "disclaimer", "cookie policy", "expression of interest",
-    "email address", "your name", "company name", "phone number", "mobile number",
+    "email address", "your name", "company name", "company", "phone number", "mobile number",
     "first name", "last name", "full name", "postal code", "zip code", "submit",
+    "product", "products", "product name", "category", "categories", "hall", "hall number",
+    "hall no", "booth", "booth number", "booth no", "stand", "stand number", "stand no",
+    "country", "country name", "location", "serial number", "s.no", "sr.no", "sl.no",
     "read more read less", "stay connected", "stay in touch", "book your space now",
     "book your space", "book space now", "receive the latest news", "contact us",
     "quick links", "quick link", "about us", "home",
@@ -150,6 +155,7 @@ DISALLOWED_EXACT_NAMES = {
     "advertisement", "advertising", "sponsored", "texpertise network", "sustainability",
     "exhibitor feedback", "exhibitor enquiry", "exhibitor inquiry",
     "visitor enquiry", "visitor registration", "buyer registration",
+    "enquire now", "enquiry now", "inquire now", "inquiry now",
     "become an exhibitor", "become a sponsor", "become a partner", "become an attendee",
     "exhibitor profiles", "exhibitor list", "exhibitors list", "exhibitor directory",
     "book your space", "book your stand", "book a pod", "get a pod", "sign up for newsletter",
@@ -159,6 +165,7 @@ DISALLOWED_EXACT_NAMES = {
     "gray", "grey", "green", "light-blue", "light blue", "light-green", "light green",
     "lime", "orange", "pink", "purple", "red", "teal", "yellow", "indigo", "brown",
     "blue-grey", "blue grey",
+    "light", "dark", "orientation", "position", "vertical", "horizontal", "layout", "default", "theme", "themes",
 }
 
 DISALLOWED_SUBSTRINGS = (
@@ -212,6 +219,29 @@ INVALID_NAME_WORDS = {
     "visitor profile", "exhibitor profile", "opening hours", "event schedule",
     "event dates", "fair dates", "how to reach", "dates and times",
     "advert", "advertisement", "advertising", "sponsored",
+    "organisers", "organizers", "organiser", "organizer",
+    "awards", "award", "sponsorship", "sponsorships", "sponsoring",
+    "enquiry", "enquiries", "inquiry", "inquiries",
+    "attend", "attending", "attendee", "attendees",
+    "social media kit", "media kit", "press kit",
+    "payment details", "payment detail", "payment", "payments",
+    "photo & video gallery", "photo gallery", "video gallery", "gallery",
+    "detailed agenda", "agenda", "speakers", "speaker", "keynote speakers",
+    "pavilions", "pavilion", "country pavilions", "state pavilions",
+    "conference stages", "stages", "stage",
+    "venue map", "floor map", "site map", "route map", "hall map",
+    "startup expo", "green bts", "behind the success",
+    "programme at-a-glance", "programme", "program", "program at a glance",
+}
+
+COMMON_LANGUAGES = {
+    "english", "french", "spanish", "italian", "german", "japanese",
+    "korean", "mandarin chinese", "mandarin", "chinese", "portuguese",
+    "russian", "hindi", "arabic", "bengali", "urdu", "indonesian",
+    "marathi", "telugu", "turkish", "tamil", "vietnamese", "tagalog",
+    "kannada", "gujarati", "polish", "ukrainian", "dutch", "greek",
+    "czech", "swedish", "thai", "hungarian", "hebrew", "danish",
+    "norwegian", "finnish", "malay", "persian", "punjabi", "malayalam",
 }
 
 CORP_ABBR_ENDINGS = (
@@ -226,6 +256,8 @@ def _is_valid_company_name(name: str) -> bool:
     name_clean = " ".join(name.strip().split())
     name_lower = name_clean.lower()
     if name_lower in {"unknown", "n/a", "none", "null", "undefined"}:
+        return False
+    if name_lower in COMMON_LANGUAGES:
         return False
     if "[email" in name_lower or "email-protection" in name_lower or "cdn-cgi" in name_lower:
         return False
@@ -260,6 +292,18 @@ def _is_valid_company_name(name: str) -> bool:
         return False
     if re.search(r"\b(?:why\s+exhibit|why\s+visit|why\s+attend)\b", name_lower):
         return False
+    if re.search(r"\b(?:photo|video)\s+gallery\b", name_lower):
+        return False
+    if re.search(r"\b(?:payment\s+details?|bank\s+details?)\b", name_lower):
+        return False
+    if re.search(r"\b(?:social\s+media\s+kit|press\s+kit)\b", name_lower):
+        return False
+    if re.search(r"\b(?:programme|program)\s+at[\-\s]a[\-\s]glance\b", name_lower):
+        return False
+    if re.search(r"\b(?:detailed\s+agenda|event\s+agenda|conference\s+agenda)\b", name_lower):
+        return False
+    if re.search(r"\b(?:venue\s+map|floor\s+map|hall\s+map)\b", name_lower):
+        return False
     if re.search(r"\b(?:book\s+(?:your\s+)?(?:space|stand|stall|pod)|reserve\s+(?:your\s+)?(?:space|stand|stall))\b", name_lower):
         return False
     if re.search(r"\b(?:exhibitors?|companies|brands?)\s*(?:&|and|\+)\s*(?:products?|services?|profiles?)\b", name_lower):
@@ -287,6 +331,9 @@ def _is_valid_company_name(name: str) -> bool:
         return False
     # Reject date strings (e.g. '22 October 2026', '23 October 2026')
     if re.search(r"\b\d{1,2}\s+(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{4}\b", name_lower):
+        return False
+    # Reject category counts / filter badges ending in count parentheses (e.g. '3D Laser Surface Texturing (3)', 'Automated Systems (25)')
+    if re.search(r"\(\d+\)$", name_clean):
         return False
     # Reject prose sentences (ends with dot or exclamation and has 5+ words, unless ending in corp abbreviation)
     words = name_clean.split()
@@ -322,15 +369,38 @@ def _extract_from_card(card, source_url: str, base_host: str) -> ExhibitorRecord
     if any(k in card_cls for k in ["advertising", "billboard", "adbox", "highlight-text", "lightbox"]):
         return None
 
-    # 1. Company Name: prefer headings, then title/name classes, then clean text
-    company_name = None
+    labeled_fields = {}
+    for element in card.find_all(True):
+        if element.find(["ul", "ol", "div", "table", "tbody"]):
+            continue
+        txt = element.get_text(" ", strip=True)
+        field_match = re.match(
+            r"^\s*(company\s*name|company|exhibitor|city|state|country|address|product\s*category|category|product|products|stand\s*no\.?|stand|booth\s*no\.?|booth|hall\s*no\.?|hall|contact\s*person|contact|email|phone|mobile\s*no\.?|mobile|tel)\s*[:\-–]\s*(.*?)\s*$",
+            txt,
+            re.IGNORECASE,
+        )
+        if field_match and field_match.group(2):
+            field_name = " ".join(field_match.group(1).lower().split()).rstrip(".")
+            val = field_match.group(2).strip()
+            if field_name not in labeled_fields or len(val) < len(labeled_fields[field_name]):
+                labeled_fields[field_name] = val
+
+    # 1. Prefer explicit company labels over headings and action links.
+    company_name = (
+        labeled_fields.get("company name")
+        or labeled_fields.get("company")
+        or labeled_fields.get("exhibitor")
+    )
+    if not company_name or not _is_valid_company_name(company_name):
+        company_name = None
 
     # Priority 1: Headings
-    for h in card.find_all(["h1", "h2", "h3", "h4", "h5", "h6"]):
-        h_text = h.get_text(" ", strip=True)
-        if _is_valid_company_name(h_text):
-            company_name = h_text
-            break
+    if not company_name:
+        for h in card.find_all(["h1", "h2", "h3", "h4", "h5", "h6"]):
+            h_text = h.get_text(" ", strip=True)
+            if _is_valid_company_name(h_text):
+                company_name = h_text
+                break
 
     # Priority 2: Elements with class or ID containing name, title, company, exhibitor, heading
     if not company_name:
@@ -387,8 +457,17 @@ def _extract_from_card(card, source_url: str, base_host: str) -> ExhibitorRecord
 
     # 2. Hall and Stall / Booth from structured elements, then card text
     card_text = card.get_text(" ", strip=True)
-    hall = None
-    booth = None
+    hall = labeled_fields.get("hall no") or labeled_fields.get("hall")
+    if hall and hall.lower() in {"details", "detail", "info", "information", "no", "number", "location"}:
+        hall = None
+    booth = (
+        labeled_fields.get("stand no")
+        or labeled_fields.get("stand")
+        or labeled_fields.get("booth no")
+        or labeled_fields.get("booth")
+    )
+    if booth and (booth.lower() in NON_BOOTH_WORDS or booth.lower() in {"details", "detail", "info", "information", "no", "number", "location", "space"}):
+        booth = None
 
     # Priority 2a: Structured card footer or dedicated label elements
     for f_el in card.find_all(True):
@@ -404,7 +483,7 @@ def _extract_from_card(card, source_url: str, base_host: str) -> ExhibitorRecord
                 hall = hm.group(1).strip()
             elif any(k in el_cls for k in ["hall", "pavilion"]) and not any(k in f_text.lower() for k in ["stall", "booth", "stand", "table"]):
                 cleaned_h = re.sub(r"(?i)^\s*(?:hall|pavilion|no\.?|#)\s*[:\-–]?\s*", "", f_text).strip()
-                if cleaned_h and len(cleaned_h) <= 25 and cleaned_h.lower() not in {"details", "detail", "info", "information", "location"}:
+                if cleaned_h and len(cleaned_h) <= 25 and cleaned_h.lower() not in {"details", "detail", "info", "information", "location", "no", "number"}:
                     hall = cleaned_h
         if not booth:
             bm = BOOTH_REGEX.search(f_text)
@@ -412,7 +491,7 @@ def _extract_from_card(card, source_url: str, base_host: str) -> ExhibitorRecord
                 booth = bm.group(1).strip()
             elif any(k in el_cls for k in ["stand", "booth", "stall"]) and not any(k in f_text.lower() for k in ["hall", "pavilion"]):
                 cleaned_b = re.sub(r"(?i)^\s*(?:stand|booth|stall|no\.?|#)\s*[:\-–]?\s*", "", f_text).strip()
-                if cleaned_b and len(cleaned_b) <= 25 and cleaned_b.lower() not in NON_BOOTH_WORDS:
+                if cleaned_b and len(cleaned_b) <= 25 and cleaned_b.lower() not in NON_BOOTH_WORDS and cleaned_b.lower() not in {"no", "number"}:
                     booth = cleaned_b
 
     # Priority 2b: Regex on card text
@@ -479,11 +558,18 @@ def _extract_from_card(card, source_url: str, base_host: str) -> ExhibitorRecord
                     booth = parts[1]
 
     # 3. Location, City, State, Country, Categories from structured rows
-    city = None
-    state = None
-    country = None
-    address = None
+    city = labeled_fields.get("city")
+    state = labeled_fields.get("state")
+    country = labeled_fields.get("country")
+    address = labeled_fields.get("address")
     categories = []
+    for category_field in ("product category", "category", "product", "products"):
+        category_text = labeled_fields.get(category_field)
+        if category_text:
+            for category in re.split(r"[,;/]+", category_text):
+                category = category.strip()
+                if category and category not in categories:
+                    categories.append(category)
 
     # Priority 3a: Extract from structured info rows or icon rows
     for row in card.select(".ex-info-row, [class*='info-row'], [class*='contact-row'], [class*='detail-row']"):
@@ -519,7 +605,7 @@ def _extract_from_card(card, source_url: str, base_host: str) -> ExhibitorRecord
         if tag_el.name in ["script", "style", "table"]:
             continue
         t_cls = (" ".join(tag_el.get("class", [])) + " " + tag_el.get("id", "")).lower()
-        if not any(k in t_cls for k in ["ex-tag", "product-tag", "category-tag", "grid__type", "grid__category", "company-type", "exhibitor-type"]):
+        if not any(k in t_cls for k in ["ex-tag", "product-tag", "category-tag", "grid__type", "grid__category", "company-type", "exhibitor-type", "eyebrow"]):
             continue
         if any(toggle_cls in t_cls for toggle_cls in ["ex-tag-toggle", "toggle"]):
             continue
@@ -552,7 +638,26 @@ def _extract_from_card(card, source_url: str, base_host: str) -> ExhibitorRecord
 
     for a in card_anchors:
         href = a["href"].strip()
-        if not href or href.startswith("#") or href.startswith("javascript:"):
+        if not href or href.startswith("#"):
+            continue
+
+        if href.startswith("javascript:"):
+            # Check for remote modal or detail navigation function calls
+            js_modal_m = re.search(
+                r"""(?:openRemoteModal|openModal|showModal|loadModal|viewProfile|showDetail|showExhibitor|openExhibitor|loadExhibitor|openProfile)\s*\(\s*['"]([^'"]+)['"]""",
+                href,
+                re.IGNORECASE,
+            )
+            if js_modal_m:
+                cand_path = js_modal_m.group(1).strip()
+                if cand_path and not cand_path.startswith(("javascript:", "#")):
+                    full_modal_url = urljoin(source_url, cand_path)
+                    parsed_modal = urlparse(full_modal_url)
+                    if parsed_modal.netloc.lower() == base_host:
+                        if not detail_url:
+                            detail_url = full_modal_url
+                    elif not website:
+                        website = full_modal_url
             continue
 
         if _is_inside_global_layout(a):
@@ -602,6 +707,38 @@ def _extract_from_card(card, source_url: str, base_host: str) -> ExhibitorRecord
                     detail_url = full_url
             elif DOMAIN_REGEX.match(a_text) and not website:
                 website = full_url
+
+    # Check data attributes and onclick for detail URL if not found in standard hrefs
+    if not detail_url:
+        for el in [card] + card.find_all(True):
+            cand_path = (
+                el.get("data-url")
+                or el.get("data-href")
+                or el.get("data-detail-url")
+                or el.get("data-modal-url")
+                or el.get("data-slug")
+            )
+            if cand_path and isinstance(cand_path, str):
+                cand_path = cand_path.strip()
+                if cand_path and not cand_path.startswith(("#", "javascript:")):
+                    full_u = urljoin(source_url, cand_path)
+                    if urlparse(full_u).netloc.lower() == base_host:
+                        detail_url = full_u
+                        break
+            onclick_val = el.get("onclick")
+            if onclick_val and isinstance(onclick_val, str):
+                onclick_m = re.search(
+                    r"""(?:openRemoteModal|openModal|showModal|loadModal|viewProfile|showDetail|showExhibitor|openExhibitor|loadExhibitor|openProfile|location\.href\s*=|window\.open)\s*(?:\(\s*|\s*=\s*)['"]([^'"]+)['"]""",
+                    onclick_val,
+                    re.IGNORECASE,
+                )
+                if onclick_m:
+                    cand_onclick = onclick_m.group(1).strip()
+                    if cand_onclick and not cand_onclick.startswith(("#", "javascript:")):
+                        full_u = urljoin(source_url, cand_onclick)
+                        if urlparse(full_u).netloc.lower() == base_host:
+                            detail_url = full_u
+                            break
 
     # Fallback text website, email, and phone from card text
     if not website:
@@ -667,6 +804,36 @@ def _extract_from_card(card, source_url: str, base_host: str) -> ExhibitorRecord
                     description = el_t
                     break
 
+    if not description:
+        for p in card.find_all("p"):
+            p_text = p.get_text(" ", strip=True)
+            if len(p_text) >= 20 and not re.match(
+                r"(?i)^\s*(?:company\s+name|city|state|country|contact\s+person|email|mobile(?:\s+no\.?)?|phone(?:\s+no\.?)?|product\s+category|category|stand\s+no\.?)\s*:",
+                p_text,
+            ) and not any(k in p_text.lower() for k in ["booth", "hall", "stand", "copyright", "privacy", "cookie", "learn more", "view profile"]):
+                description = p_text
+                break
+
+    if labeled_fields.get("email"):
+        for em in extract_all_emails(labeled_fields["email"]):
+            if em not in emails:
+                emails.append(em)
+        if not email and emails:
+            email = emails[0]
+
+    phone_cand = (
+        labeled_fields.get("mobile no")
+        or labeled_fields.get("mobile")
+        or labeled_fields.get("phone")
+        or labeled_fields.get("tel")
+    )
+    if phone_cand:
+        for ph in extract_all_phones(phone_cand, country=country):
+            if ph not in phones:
+                phones.append(ph)
+        if not phone and phones:
+            phone = phones[0]
+
     for em in extract_all_emails(card_text):
         if em not in emails:
             emails.append(em)
@@ -684,6 +851,7 @@ def _extract_from_card(card, source_url: str, base_host: str) -> ExhibitorRecord
         if booth_clean in {
             "ing", "and", "the", "to", "in", "at", "of", "a", "an", "is",
             "are", "as", "by", "for", "with", "from", "on", "no", "not",
+            "number", "space", "stand", "booth", "stall",
         }:
             booth = None
     if hall:
@@ -691,6 +859,7 @@ def _extract_from_card(card, source_url: str, base_host: str) -> ExhibitorRecord
         if hall_clean in {
             "ing", "and", "the", "to", "in", "at", "of", "a", "an", "is",
             "are", "as", "by", "for", "with", "from", "on", "no", "not",
+            "number", "hall", "pavilion", "location",
         }:
             hall = None
 
@@ -704,6 +873,7 @@ def _extract_from_card(card, source_url: str, base_host: str) -> ExhibitorRecord
         city=city,
         state=state,
         category=categories,
+        products=categories,
         description=description,
         detail_url=detail_url,
         email=email,
@@ -761,6 +931,8 @@ def _extract_from_tables(
             email_idx = None
             phone_idx = None
             address_idx = None
+            country_idx = None
+            product_idx = None
             score = 0
 
             for idx, h in enumerate(headers):
@@ -768,7 +940,15 @@ def _extract_from_tables(
                     if web_idx is None:
                         web_idx = idx
                         score += 2
-                elif any(k in h for k in ["company", "exhibitor", "firm", "participant", "name"]):
+                elif any(k in h for k in ["product", "products", "category", "categories", "segment", "profile"]):
+                    if product_idx is None:
+                        product_idx = idx
+                        score += 2
+                elif any(k in h for k in ["country", "nation", "origin"]):
+                    if country_idx is None:
+                        country_idx = idx
+                        score += 2
+                elif any(k in h for k in ["company", "exhibitor", "firm", "participant", "name", "organization"]):
                     if company_idx is None:
                         company_idx = idx
                         score += 3
@@ -780,7 +960,7 @@ def _extract_from_tables(
                     if hall_idx is None:
                         hall_idx = idx
                         score += 1
-                elif any(k in h for k in ["address", "street", "city", "state", "postal"]):
+                elif any(k in h for k in ["address", "street", "city", "state", "postal", "zip"]):
                     if address_idx is None:
                         address_idx = idx
                         score += 1
@@ -801,15 +981,15 @@ def _extract_from_tables(
             if company_idx is not None and score > best_score:
                 best_score = score
                 best_header_idx = r_idx
-                best_schema = (company_idx, booth_idx, hall_idx, web_idx, email_idx, phone_idx, address_idx)
+                best_schema = (company_idx, booth_idx, hall_idx, web_idx, email_idx, phone_idx, address_idx, country_idx, product_idx)
 
         if best_header_idx is not None:
             last_table_schema = best_schema
-            company_idx, booth_idx, hall_idx, web_idx, email_idx, phone_idx, address_idx = best_schema
+            company_idx, booth_idx, hall_idx, web_idx, email_idx, phone_idx, address_idx, country_idx, product_idx = best_schema
             rows = all_table_rows[best_header_idx + 1:]
         elif last_table_schema is not None:
             # Continuation table in paginated/tabbed directory layout
-            company_idx, booth_idx, hall_idx, web_idx, email_idx, phone_idx, address_idx = last_table_schema
+            company_idx, booth_idx, hall_idx, web_idx, email_idx, phone_idx, address_idx, country_idx, product_idx = last_table_schema
             rows = all_table_rows
         else:
             # Headerless table detection
@@ -836,8 +1016,10 @@ def _extract_from_tables(
                             best_idx = c_idx
                 if best_idx is not None:
                     company_idx = best_idx
+                    country_idx = None
+                    product_idx = None
                     rows = all_table_rows
-                    last_table_schema = (company_idx, booth_idx, hall_idx, web_idx, email_idx, phone_idx, address_idx)
+                    last_table_schema = (company_idx, booth_idx, hall_idx, web_idx, email_idx, phone_idx, address_idx, country_idx, product_idx)
                 else:
                     continue
             else:
@@ -854,6 +1036,34 @@ def _extract_from_tables(
                 booth = cols[booth_idx].get_text(" ", strip=True) if booth_idx is not None and len(cols) > booth_idx else None
                 hall = cols[hall_idx].get_text(" ", strip=True) if hall_idx is not None and len(cols) > hall_idx else None
                 address = cols[address_idx].get_text(" ", strip=True) if address_idx is not None and len(cols) > address_idx else None
+                country = cols[country_idx].get_text(" ", strip=True) if country_idx is not None and len(cols) > country_idx else None
+
+                # Clean hall and booth against header leakage or dummy dash
+                if hall:
+                    hall_clean = hall.strip().lower()
+                    if hall_clean in {"number", "no", "details", "hall", "hall no", "hall number", "-", "n/a", "none"}:
+                        hall = None
+                    elif hall_clean in {"ing", "and", "the", "to", "in", "at", "of", "a", "an", "is"}:
+                        hall = None
+                if booth:
+                    booth_clean = booth.strip().lower()
+                    if booth_clean in {"number", "no", "details", "booth", "booth no", "booth number", "stand", "stand no", "stand number", "-", "n/a", "none"}:
+                        booth = None
+                    elif booth_clean in {"ing", "and", "the", "to", "in", "at", "of", "a", "an", "is"}:
+                        booth = None
+                if country:
+                    country_clean = country.strip()
+                    if country_clean in {"-", "N/A", "n/a", "None", "null"}:
+                        country = None
+                    else:
+                        country = country_clean
+
+                product_raw = cols[product_idx].get_text(" ", strip=True) if product_idx is not None and len(cols) > product_idx else None
+                products = []
+                if product_raw:
+                    p_clean = product_raw.strip()
+                    if p_clean not in {"-", "N/A", "n/a", "None", "null"}:
+                        products = [p.strip() for p in re.split(r"[,;/]+", p_clean) if p.strip()]
 
                 web = None
                 if web_idx is not None and len(cols) > web_idx:
@@ -883,6 +1093,9 @@ def _extract_from_tables(
                     hall=hall,
                     website=web,
                     address=address,
+                    country=country,
+                    category=products,
+                    products=products,
                     email=email,
                     phone=phone,
                     detail_url=detail_url,
@@ -907,8 +1120,22 @@ def _extract_from_lists(
             continue
         if exclude_container_ids and any(id(p) in exclude_container_ids for p in list_el.parents):
             continue
+        # Skip lists inside forms (e.g. faceted search / category selection checkboxes)
+        if list_el.find_parent("form") is not None:
+            continue
+        # Skip lists that contain multiple form controls
+        if len(list_el.find_all(["input", "select", "textarea"])) >= 2:
+            continue
         lis = list_el.find_all("li", recursive=False)
         if len(lis) < 5:
+            continue
+        # Skip lists where items are key-value metadata fields (e.g. within an exhibitor card)
+        sample_lis = [li.get_text(" ", strip=True) for li in lis[:10]]
+        metadata_match_count = sum(
+            1 for txt in sample_lis
+            if re.match(r"^\s*(?:email|contact|phone|mobile|tel|address|city|state|country|hall|stand|booth|product|products|category|fax|web|website)\s*[:\-–]", txt, re.I)
+        )
+        if metadata_match_count >= 2:
             continue
         valid_lis = []
         for li in lis:
@@ -1030,14 +1257,28 @@ def _extract_from_links(
     for link in soup.find_all("a", href=True):
         if _is_inside_global_layout(link):
             continue
-        href_lower = link["href"].lower()
+        href_raw = link["href"].strip()
+        if not href_raw or href_raw.startswith("#"):
+            continue
+        if href_raw.startswith("javascript:"):
+            js_modal_m = re.search(
+                r"""(?:openRemoteModal|openModal|showModal|loadModal|viewProfile|showDetail|showExhibitor)\s*\(\s*['"]([^'"]+)['"]""",
+                href_raw,
+                re.IGNORECASE,
+            )
+            if js_modal_m:
+                href_raw = js_modal_m.group(1).strip()
+            else:
+                continue
+
+        href_lower = href_raw.lower()
         if any(ign in href_lower for ign in ["cdn-cgi", "email-protection"]):
             continue
         name = link.get_text(" ", strip=True)
         if not _is_valid_company_name(name):
             continue
 
-        detail_url = urljoin(source_url, link["href"])
+        detail_url = urljoin(source_url, href_raw)
         parsed_link = urlparse(detail_url)
         link_host = parsed_link.netloc.lower()
         link_path_clean = parsed_link.path.rstrip("/").lower()
@@ -1083,7 +1324,7 @@ def _extract_from_links(
     return records
 
 
-def extract_html_records(
+def _extract_html_records_internal(
     html: str,
     source_url: str,
 ) -> list[ExhibitorRecord]:
@@ -1107,6 +1348,10 @@ def extract_html_records(
             ".exhibitor-card",
             ".exhibitor-item",
             ".ex-card",
+            "[class*='exhibitors-list__items__item']",
+            "[class*='exhibitor-list__items__item']",
+            "[class*='exhibitors-list__item']",
+            ".m-exhibitors-list__items__item",
             "[class*='exhibitor-search-result-item']",
             "[class*='search-result-item']",
             "[class*='exhibitor-card']",
@@ -1115,6 +1360,9 @@ def extract_html_records(
             "[class*='company-item']",
             "[class*='directory-item']",
             "[class*='directory-card']",
+            ".jet-listing-grid__item",
+            "[class*='feature-block']",
+            "[class*='inner-box']",
             "[class*='ex-card']",
             "[class*='card']",
         ]:
@@ -1214,11 +1462,19 @@ def extract_html_records(
                             web_count += 1
                     # If it was flagged as layout, but is actually an exhibitor card cluster (e.g. grid items)
                     if has_layout_class and not has_exhibitor_class:
-                        # Reject if elements contain large nested lists or tables (it's a column/page wrapper, not an individual card)
-                        if any(len(el.find_all("li")) > 5 or len(el.find_all("tr")) > 5 for el in found):
-                            continue
-                        if valid_names_count == 0 or (detail_count == 0 and booth_count == 0 and web_count == 0 and len(found) < 10):
-                            continue
+                        has_card_evidence = (
+                            valid_names_count >= 2
+                            and (booth_count > 0 or detail_count > 0 or web_count > 0)
+                        )
+                        if not has_card_evidence:
+                            # Reject if elements contain large nested lists or tables (it's a column/page wrapper, not an individual card)
+                            if any(len(el.find_all("li")) > 5 or len(el.find_all("tr")) > 5 for el in found):
+                                continue
+                            if valid_names_count == 0 or (detail_count == 0 and booth_count == 0 and web_count == 0):
+                                continue
+                        else:
+                            if any(len(el.find_all("li")) > 30 or len(el.find_all("tr")) > 30 for el in found):
+                                continue
                     candidate_options.append({
                         "elements": found,
                         "valid_count": valid_names_count,
@@ -1293,3 +1549,18 @@ def extract_html_records(
         records = _extract_from_links(soup, source_url, base_host)
 
     return records
+
+
+def extract_html_records(
+    html: str,
+    source_url: str,
+) -> list[ExhibitorRecord]:
+    """
+    Public entry point for HTML exhibitor record extraction.
+    Acts as a deterministic, non-recursive backend router based on SCRAPER_HTML_BACKEND.
+    Defaults to 'legacy' (BeautifulSoup).
+    """
+    from app.extraction.adapters.factory import HTMLExtractorFactory
+
+    adapter = HTMLExtractorFactory.create()
+    return adapter.extract(html=html, source_url=source_url)

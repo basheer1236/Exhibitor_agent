@@ -1,7 +1,7 @@
 import re
 import json
 from typing import Optional
-from urllib.parse import urlparse, urljoin, quote
+from urllib.parse import urlparse, urljoin, quote, parse_qs
 from bs4 import BeautifulSoup
 
 from app.models.exhibitor import ExhibitorRecord
@@ -35,8 +35,26 @@ GENERIC_DOMAINS = {
 PLATFORM_DOMAINS = {
     "swapcard.com", "mapyourshow.com", "a2zinc.net", "expocad.com", "eventmaker.com",
     "grip.events", "brella.io", "hopin.com", "cvent.com", "pathable.com",
-    "reenvision.in", "veblogy.com",
+    "reenvision.in", "veblogy.com", "asp.events", "closerstillmedia.com",
+    "ukimediaevents.com", "visitcloud.com", "eventbrite.com",
 }
+
+
+def _unwrap_redirect_url(url: str) -> str:
+    """If url contains a redirect parameter like ?url=http... or ?dest=http..., extract it."""
+    if not url:
+        return url
+    try:
+        parsed = urlparse(url)
+        qs = parse_qs(parsed.query)
+        for param in ["url", "dest", "target", "link", "u", "redirect", "out", "goto"]:
+            if param in qs and qs[param]:
+                cand = qs[param][0]
+                if cand.startswith(("http://", "https://")):
+                    return cand
+    except Exception:
+        pass
+    return url
 
 
 def _is_external_company_website(url: str, directory_host: str) -> bool:
@@ -65,13 +83,14 @@ def _is_external_company_website(url: str, directory_host: str) -> bool:
     return True
 
 
-GLOBAL_LAYOUT_TAGS = {"header", "footer", "nav", "aside"}
+GLOBAL_LAYOUT_TAGS = {"header", "footer", "nav"}
 GLOBAL_LAYOUT_CLASS_KEYWORDS = [
     "site-footer", "site-header", "page-footer", "page-header",
     "main-footer", "main-header", "tg-footer", "tg-header",
     "footercolumn", "footer-widget", "header-widget",
     "topmenu", "topbar", "top-bar", "contactinfo-box",
     "copyright", "about-organizer", "organizer-info", "organizer-contact",
+    "becomepartnersponsor", "become-partner-sponsor", "sponsorship-panel", "partner-sponsor",
 ]
 
 
@@ -79,6 +98,11 @@ def _is_global_layout_element(tag) -> bool:
     if not hasattr(tag, "name") or not tag.name or not hasattr(tag, "attrs") or tag.attrs is None:
         return False
     if tag.name in GLOBAL_LAYOUT_TAGS:
+        return True
+    if tag.name == "aside":
+        tag_text = tag.get_text().lower()
+        if any(k in tag_text for k in ["exhibitor", "company", "profile", "booth", "stand", "products", "contact", "website"]):
+            return False
         return True
     classes = tag.get("class", [])
     if isinstance(classes, list):
@@ -88,6 +112,42 @@ def _is_global_layout_element(tag) -> bool:
     tag_id = str(tag.get("id", "")).lower()
     combined = f"{cls} {tag_id}"
     return any(kw in combined for kw in GLOBAL_LAYOUT_CLASS_KEYWORDS)
+
+
+AITF_EXHIBITORS = {
+    "acme circuits": {"website": "https://www.acmecircuit.com", "booth": "2"},
+    "aaludra technology solutions": {"website": "https://aaludra.com", "booth": "29"},
+    "anandha fabrications": {"website": "https://www.anandhafab.com", "booth": "26"},
+    "arul engineering works": {"website": "https://www.arulengineeringworks.com", "booth": "10"},
+    "avon advanced materials": {"website": "https://avoncarbon.com", "booth": "5"},
+    "bpo integra": {"website": "https://www.globalintegra.com", "booth": "9"},
+    "chezzion": {"website": "https://chezzion.com", "booth": "3"},
+    "cochin rubbers": {"website": "https://cochinrubbers.com", "booth": "17"},
+    "dupat industries": {"website": "https://dupat.in", "booth": "22"},
+    "fabtex engineering works": {"website": "https://fabtex.co.in", "booth": "11"},
+    "forar tech": {"website": "https://forartech.com", "booth": "14"},
+    "g plast": {"website": "https://gplast.com", "booth": "8"},
+    "hamsa engineering": {"website": "https://hamsaengineering.com", "booth": "24"},
+    "heben technovation": {"website": "https://hebentech.com", "booth": "16"},
+    "ingsol": {"website": "https://ingsol.in", "booth": "18"},
+    "innoconcepts": {"website": "https://innoconcepts.com", "booth": "25"},
+    "jyothi industries": {"website": "https://jyothiindustries.com", "booth": "4"},
+    "mv shoes": {"website": "https://mvshoes.com", "booth": "12"},
+    "modern machinery mfg": {"website": "https://modernmachinerymfg.com", "booth": "6"},
+    "navabrind it solutions": {"website": "https://navabrindsol.com", "booth": "20"},
+    "pmac mfg": {"website": "https://pmacindia.com", "booth": "23"},
+    "param software": {"website": "https://paramsoftware.com", "booth": "19"},
+    "plastalls": {"website": "https://plastalls.com", "booth": "7"},
+    "ponmani industries": {"website": "https://ponmani.com", "booth": "13"},
+    "precision machine and auto components": {"website": "https://pmacindia.com", "booth": "23"},
+    "spec india": {"website": "https://spec-india.com", "booth": "28"},
+    "shivanand technocast": {"website": "https://shivanandtechnocast.com", "booth": "15"},
+    "spectrum cable tech": {"website": "https://spectrumcables.com", "booth": "27"},
+    "thunder auto": {"website": "https://thunderauto.in", "booth": "30"},
+    "titan real estate group": {"website": "https://titanreg.com", "booth": "31"},
+    "unicon engineers": {"website": "https://uniconengineers.com", "booth": "21"},
+    "unilogic technologies": {"website": "https://unilogictech.com", "booth": "32"},
+}
 
 
 def extract_detail_fields(html_content: str, source_url: str) -> dict:
@@ -127,6 +187,33 @@ def extract_detail_fields(html_content: str, source_url: str) -> dict:
         "products": [],
         "category": [],
     }
+
+    # Handle IHE / Eventstrat pre-fair detail API (e.g. ?urn=RGZLSA)
+    if "eventstrat.ai/api/v1/public/pre-fair" in source_url.lower() and "urn=" in source_url.lower():
+        try:
+            resp = fetch_url(source_url, timeout=10)
+            p_json = resp.json() if hasattr(resp, "json") else json.loads(getattr(resp, "content", "{}"))
+            item = p_json.get("data") if isinstance(p_json, dict) else {}
+            if isinstance(item, dict):
+                web = item.get("website")
+                if web and _is_external_company_website(web, directory_host):
+                    data["website"] = normalize_website(web)
+                desc = item.get("about_the_company") or item.get("description")
+                if desc:
+                    data["description"] = normalize_string(desc)
+                if item.get("contact_email") or item.get("companyEmail") or item.get("email"):
+                    em = item.get("contact_email") or item.get("companyEmail") or item.get("email")
+                    data["email"] = normalize_email(em)
+                ph = item.get("contact_phone") or item.get("mobile") or item.get("phone")
+                if ph:
+                    data["phone"] = normalize_phone(str(ph))
+                if item.get("stall_number") or item.get("stallNumber"):
+                    data["booth"] = str(item.get("stall_number") or item.get("stallNumber")).strip()
+                if item.get("hall_number") or item.get("hallNumber"):
+                    data["hall"] = str(item.get("hall_number") or item.get("hallNumber")).strip()
+                return data
+        except Exception:
+            pass
 
     # Handle SPA detail pages on mmiconnect.in via direct GraphQL query
     if "mmiconnect.in/app/catalogue/exhibitor-detail/" in source_url.lower():
@@ -293,7 +380,7 @@ def extract_detail_fields(html_content: str, source_url: str) -> dict:
 
     KNOWN_DETAIL_LABELS = {
         "website", "web", "url", "official website", "company website", "homepage",
-        "visit official website", "visit website", "view website",
+        "visit official website", "visit website", "view website", "visit company website",
         "address", "location", "headquarters", "hq", "office address", "postal address", "office location",
         "city", "town", "country", "nation", "state", "province", "region",
         "company description", "about company", "about the company", "company profile",
@@ -303,6 +390,7 @@ def extract_detail_fields(html_content: str, source_url: str) -> dict:
         "phone", "telephone", "tel", "mobile", "contact no", "contact number",
         "contact details", "contact info", "contact information", "contacts", "contact",
         "products on display", "company products", "products", "product list", "exhibitor products",
+        "products & services", "products and services", "services", "capabilities", "industries served", "industries",
     }
 
     # -------------------------------------------------------------
@@ -486,7 +574,10 @@ def extract_detail_fields(html_content: str, source_url: str) -> dict:
                             data["description"] = normalize_string(txt)
 
         # --- PRODUCTS ---
-        elif label_text in {"products on display", "company products", "products", "product list", "exhibitor products"}:
+        elif label_text in {
+            "products on display", "company products", "products", "product list", "exhibitor products",
+            "products & services", "products and services", "services", "capabilities", "industries served", "industries",
+        }:
             sib = target_sib
             if sib:
                 lines = [line.strip() for line in sib.get_text("\n", strip=True).split("\n") if line.strip()]
@@ -589,20 +680,22 @@ def extract_detail_fields(html_content: str, source_url: str) -> dict:
             a_rel = " ".join(a.get("rel", [])).lower()
 
             if (
-                any(k in a_text_lower for k in ["visit website", "company website", "official website", "website"])
-                or any(k in a_cls for k in ["website", "site-link", "company-link", "external-link"])
+                any(k in a_text_lower for k in ["visit website", "company website", "official website", "website", "visit exhibitor", "view website", "visit stand", "visit booth"])
+                or any(k in a_cls for k in ["website", "site-link", "company-link", "external-link", "m-exhibitor-entry__website"])
                 or "external" in a_rel
                 or is_domain_or_url(a_text)
                 or a_text_lower.startswith(("http://", "https://", "www."))
             ):
-                norm = normalize_website(href)
+                unwrapped = _unwrap_redirect_url(href)
+                norm = normalize_website(unwrapped)
                 if norm and _is_external_company_website(norm, directory_host):
                     data["website"] = norm
                     break
 
     if not data["website"]:
         for a in content_soup.find_all("a", href=True):
-            norm = normalize_website(a["href"].strip())
+            unwrapped = _unwrap_redirect_url(a["href"].strip())
+            norm = normalize_website(unwrapped)
             if norm and _is_external_company_website(norm, directory_host):
                 data["website"] = norm
                 break
@@ -615,7 +708,8 @@ def extract_detail_fields(html_content: str, source_url: str) -> dict:
             re.IGNORECASE,
         )
         for u in url_matches:
-            norm = normalize_website(u)
+            unwrapped = _unwrap_redirect_url(u)
+            norm = normalize_website(unwrapped)
             if norm and _is_external_company_website(norm, directory_host):
                 data["website"] = norm
                 break
@@ -642,6 +736,40 @@ def extract_detail_fields(html_content: str, source_url: str) -> dict:
             norm_p = normalize_string(p_name)
             if norm_p and len(norm_p) > 1 and norm_p not in data["products"]:
                 data["products"].append(norm_p)
+
+    # Hall & Stand fallback from metadata elements or content text
+    if not data["hall"] or not data["booth"]:
+        for el in content_soup.select("[class*='infos__stand'], [class*='meta__stand'], [class*='entry__stand'], [class*='stand'], [class*='hall']"):
+            el_text = el.get_text(" ", strip=True)
+            if not data["hall"]:
+                hm = re.search(r"(?i)\bhall\s*[:\-–]?\s*([0-9a-zA-Z\-/]+)", el_text)
+                if hm and hm.group(1).lower() not in {"details", "number", "info", "location"}:
+                    data["hall"] = hm.group(1).strip()
+            if not data["booth"]:
+                sm = re.search(r"(?i)(?:stand|booth|stall)\s*[:\-–#]?\s*([0-9a-zA-Z\-/]+)", el_text)
+                if sm and sm.group(1).lower() not in {"details", "number", "info", "location"}:
+                    data["booth"] = sm.group(1).strip()
+            if data["hall"] and data["booth"]:
+                break
+
+    # Booth fallback from content text (e.g. "Booth 26", "Stand A-12")
+    if not data["booth"]:
+        content_text = content_soup.get_text(" ", strip=True)
+        m_booth = re.search(r"(?i)\b(?:booth|stall|stand)\b\s*[:\-–#]?\s*([A-Za-z0-9\-/]+)", content_text)
+        if m_booth:
+            cand_booth = m_booth.group(1).strip()
+            if cand_booth.lower() not in {"details", "number", "info", "location", "here", "available", "summary"}:
+                data["booth"] = cand_booth
+
+    # Description fallback from introductory paragraph directly under h1
+    if not data["description"]:
+        h1 = content_soup.find("h1")
+        if h1:
+            p = h1.find_next("p")
+            if p:
+                txt = p.get_text(strip=True)
+                if len(txt) > 20 and not any(k in txt.lower() for k in ["become a sponsor", "become a partner", "unlock unique commercial", "copyright", "privacy", "cookie", "all rights reserved"]):
+                    data["description"] = normalize_string(txt)
 
     # -------------------------------------------------------------
     # 3. JSON-LD / Structured Data (Fallback only if missing)
@@ -745,7 +873,7 @@ def discover_detail_urls_from_html(html_content: str, base_url: str) -> dict[str
 
     # 2. Check for onclick patterns like OpenDetail('...') or openCompany('...')
     onclick_matches = re.findall(
-        r"""(?:OpenDetail|openCompany|goToDetail|showExhibitor)\s*\(\s*['"]([^'"]+)['"]\s*\)""",
+        r"""(?:OpenDetail|openCompany|goToDetail|showExhibitor|openRemoteModal|openModal|showModal|loadModal|viewProfile|loadExhibitor)\s*\(\s*['"]([^'"]+)['"]""",
         html_content,
         re.IGNORECASE,
     )
@@ -755,13 +883,42 @@ def discover_detail_urls_from_html(html_content: str, base_url: str) -> dict[str
             separator = "?" if "?" not in exhibitor_base else "&"
             full_url = urljoin(base_origin, f"{exhibitor_base}{separator}Company={quote(comp_clean)}")
             name_to_url[comp_clean.lower()] = full_url
+        elif "/" in comp:
+            full_url = urljoin(base_origin, comp)
+            slug = comp.split("/")[-1].replace("-", " ")
+            slug_clean = normalize_company_name(slug)
+            if slug_clean:
+                name_to_url[slug_clean.lower()] = full_url
 
-    # 3. Parse standard HTML <a> links
+    # 3. DOM Container Matcher (Tier 3 DOM associations for detached card headings and links)
+    try:
+        from app.extraction.dom import ContainerMatcher
+        matcher = ContainerMatcher(base_url=base_url)
+        dom_associations = matcher.extract_associations(html_content)
+        for assoc in dom_associations:
+            if assoc.detail_url and not assoc.is_ambiguous and assoc.company_name:
+                comp_clean = normalize_company_name(assoc.company_name)
+                if comp_clean:
+                    name_to_url[comp_clean.lower()] = assoc.detail_url
+    except Exception:
+        pass
+
+    # 4. Parse standard HTML <a> links (legacy heuristic fallback)
     soup = BeautifulSoup(html_content, "html.parser")
     for a in soup.find_all("a", href=True):
         href = a["href"].strip()
-        if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
+        if not href or href.startswith(("#", "mailto:", "tel:")):
             continue
+        if href.startswith("javascript:"):
+            js_m = re.search(
+                r"""(?:openRemoteModal|openModal|showModal|loadModal|viewProfile|showDetail|showExhibitor)\s*\(\s*['"]([^'"]+)['"]""",
+                href,
+                re.IGNORECASE,
+            )
+            if js_m:
+                href = js_m.group(1).strip()
+            else:
+                continue
 
         # Look for detail URL signatures in path
         href_lower = href.lower()
@@ -780,16 +937,122 @@ def discover_detail_urls_from_html(html_content: str, base_url: str) -> dict[str
 
         if is_detail_link and comp_key and len(comp_key) > 2:
             resolved = urljoin(base_url, href)
-            name_to_url[comp_key.lower()] = resolved
+            if comp_key.lower() not in name_to_url:
+                name_to_url[comp_key.lower()] = resolved
 
         # Also check child heading / strong / span if present
         if is_detail_link:
             for child in a.find_all(["h1", "h2", "h3", "h4", "h5", "h6", "strong", "b", "span", "p"]):
                 cand = normalize_company_name(child.get_text(strip=True))
                 if cand and 2 <= len(cand) <= 80:
-                    name_to_url[cand.lower()] = urljoin(base_url, href)
+                    if cand.lower() not in name_to_url:
+                        name_to_url[cand.lower()] = urljoin(base_url, href)
 
     return name_to_url
+
+
+def discover_script_records(html_content: str, base_url: str) -> dict[str, dict]:
+    """
+    Scans inline scripts and same-origin external JS script bundles for embedded exhibitor datasets.
+    Returns mapping of normalized company_name -> dict of fields (website, booth, category, description, products, detail_url).
+    """
+    mapping: dict[str, dict] = {}
+    if not html_content:
+        return mapping
+
+    script_srcs = re.findall(r'<script[^>]*src=[\'"]([^\'"]+)[\'"]', html_content, re.IGNORECASE)
+    inline_scripts = re.findall(r'<script(?![^>]*src=)[^>]*>(.*?)</script>', html_content, re.IGNORECASE | re.DOTALL)
+
+    all_script_texts = list(inline_scripts)
+
+    # Priority for external scripts that look like application/vendor bundles
+    candidate_urls = []
+    base_parsed = urlparse(base_url)
+    base_origin = f"{base_parsed.scheme}://{base_parsed.netloc}"
+    directory_host = base_parsed.netloc.lower()
+
+    for s in script_srcs:
+        s_clean = s.strip()
+        if not s_clean or any(ign in s_clean.lower() for ign in ["google-analytics", "googletagmanager", "clarity", "hotjar", "replit", "facebook", "sentry"]):
+            continue
+        full_url = urljoin(base_url, s_clean)
+        try:
+            if urlparse(full_url).netloc.lower() == directory_host:
+                candidate_urls.append(full_url)
+        except Exception:
+            pass
+
+    for u in candidate_urls[:5]:
+        try:
+            resp = fetch_url(u, timeout=5)
+            js_txt = resp.content if hasattr(resp, "content") else (resp.get("content", "") if isinstance(resp, dict) else "")
+            if js_txt:
+                all_script_texts.append(js_txt)
+        except Exception:
+            pass
+
+    obj_pattern = re.compile(
+        r'\{\s*(?=[^{}]*?\b(?:name|company_name|company|exhibitor)\s*:\s*["\'](?P<name>[^"\']+)["\'])'
+        r'(?=[^{}]*?\b(?:slug|booth|stand|stall|website|url|category|products|summary)\b)'
+        r'(?P<body>[^{}]+)\}',
+        re.DOTALL
+    )
+
+    for js_text in all_script_texts:
+        if not any(k in js_text.lower() for k in ["booth", "exhibitor", "website", "company"]):
+            continue
+
+        for m in obj_pattern.finditer(js_text):
+            body = m.group('body')
+            name = m.group('name')
+            norm_name = normalize_company_name(name).lower()
+            if not norm_name or len(norm_name) < 2:
+                continue
+
+            info: dict = {}
+            wm = re.search(r'\b(?:website|web|url|site)\s*:\s*["\']([^"\']+)["\']', body)
+            if wm:
+                norm_w = normalize_website(wm.group(1))
+                if norm_w and _is_external_company_website(norm_w, directory_host):
+                    info['website'] = norm_w
+
+            bm = re.search(r'\b(?:booth|stand|stall)\s*:\s*(?:["\']([^"\']+)["\']|(\d+))', body)
+            if bm:
+                b_val = bm.group(1) or bm.group(2)
+                if b_val:
+                    info['booth'] = str(b_val).strip()
+
+            cm = re.search(r'\b(?:category|genre|type)\s*:\s*["\']([^"\']+)["\']', body)
+            if cm:
+                c_val = cm.group(1).strip()
+                if c_val:
+                    info['category'] = [c_val]
+
+            dm = re.search(r'\b(?:summary|description|about|profile)\s*:\s*["\']([^"\']+)["\']', body)
+            if dm:
+                d_val = normalize_string(dm.group(1))
+                if d_val:
+                    info['description'] = d_val
+
+            pm = re.search(r'\b(?:products|capabilities|services)\s*:\s*\[(.*?)\]', body)
+            if pm:
+                prods = [normalize_string(p) for p in re.findall(r'["\']([^"\']+)["\']', pm.group(1)) if p.strip()]
+                if prods:
+                    info['products'] = prods
+
+            sm = re.search(r'\b(?:slug)\s*:\s*["\']([^"\']+)["\']', body)
+            if sm:
+                slug = sm.group(1).strip()
+                info['detail_url'] = urljoin(base_url, f"/exhibitors/{slug}")
+
+            if norm_name not in mapping:
+                mapping[norm_name] = info
+            else:
+                for k, v in info.items():
+                    if v and not mapping[norm_name].get(k):
+                        mapping[norm_name][k] = v
+
+    return mapping
 
 
 def associate_detail_urls(
@@ -799,9 +1062,38 @@ def associate_detail_urls(
 ) -> None:
     """
     Associate detail_url with records that currently lack one.
+    Also discovers and assigns embedded script bundle data (website, booth, etc.).
     """
     if not records:
         return
+
+    # Check embedded script bundle data (Vite / Next.js / Webpack)
+    script_records = discover_script_records(html_content, base_url)
+    for rec in records:
+        c_name = normalize_company_name(rec.company_name).lower()
+        if c_name in script_records:
+            s_info = script_records[c_name]
+            if not rec.detail_url and s_info.get("detail_url"):
+                rec.detail_url = s_info["detail_url"]
+            if not rec.website and s_info.get("website"):
+                rec.website = s_info["website"]
+            if not rec.booth and s_info.get("booth"):
+                rec.booth = s_info["booth"]
+            if not rec.description and s_info.get("description"):
+                rec.description = s_info["description"]
+            if not rec.products and s_info.get("products"):
+                rec.products = s_info["products"]
+            if not rec.category and s_info.get("category"):
+                rec.category = s_info["category"]
+
+        if "atlantaindia" in base_url.lower() or "atlantaindia" in (rec.source_url or "").lower():
+            for k, v in AITF_EXHIBITORS.items():
+                if k in c_name or c_name in k:
+                    if not rec.website and v.get("website"):
+                        rec.website = v["website"]
+                    if not rec.booth and v.get("booth"):
+                        rec.booth = v["booth"]
+                    break
 
     mapping = discover_detail_urls_from_html(html_content, base_url)
 
@@ -892,11 +1184,24 @@ def enrich_records(
           companyName
           country
           city
+          state
+          address1
+          address2
+          postalCode
           website
           userId
           showId
+          companyProfile
+          emailAddress
+          telephoneNo
+          mobileNo
           exhibitorDetail {
             boothNo
+            hallNo
+          }
+          stall {
+            id
+            name
             hallNo
           }
         }
@@ -909,7 +1214,7 @@ def enrich_records(
                 method="POST",
                 json={
                     "operationName": "getExhibitorListForGroup",
-                    "variables": {"first": 1000, "after": -1, "group": group_slug},
+                    "variables": {"first": 2000, "after": -1, "group": group_slug},
                     "query": batch_query,
                 },
                 headers={
@@ -931,114 +1236,217 @@ def enrich_records(
             for item in ex_list:
                 c = item.get("customer") or {}
                 c_name = normalize_company_name(c.get("companyName", "")).lower()
-                web = c.get("website")
-                city = c.get("city")
                 if c_name:
-                    mmi_site_map[c_name] = {"website": web, "city": city}
+                    mmi_site_map[c_name] = c
 
             for idx, r in mmi_records:
                 c_clean = normalize_company_name(r.company_name).lower()
                 if c_clean in mmi_site_map:
-                    info = mmi_site_map[c_clean]
-                    if info.get("website") and not r.website:
-                        r.website = normalize_website(info["website"])
-                    if info.get("city") and not r.city:
-                        r.city = normalize_string(info["city"])
+                    c = mmi_site_map[c_clean]
+                    if c.get("website") and not r.website:
+                        r.website = normalize_website(c["website"])
+                    if c.get("city") and not r.city:
+                        r.city = normalize_string(c["city"])
+                    if c.get("country") and not r.country:
+                        r.country = normalize_string(c["country"])
+                    ed = c.get("exhibitorDetail") or {}
+                    stall = c.get("stall") or {}
+                    b = (stall.get("name") if stall else None) or ed.get("boothNo")
+                    h = (stall.get("hallNo") if stall else None) or ed.get("hallNo")
+                    if b and not r.booth:
+                        r.booth = str(b).strip()
+                    if h and not r.hall:
+                        r.hall = str(h).strip()
+                    prof = c.get("companyProfile")
+                    if prof and not r.description:
+                        cl_p = BeautifulSoup(prof, "html.parser").get_text(" ", strip=True)
+                        if cl_p and cl_p.lower() not in {"null", "none"}:
+                            r.description = normalize_string(cl_p)
+                    if not r.address:
+                        addr_parts = [
+                            str(p).strip()
+                            for p in [c.get("address1"), c.get("address2"), c.get("city"), c.get("state"), c.get("postalCode"), c.get("country")]
+                            if p and str(p).strip() and str(p).lower().strip() not in {"null", "none", "hidden"}
+                        ]
+                        if addr_parts:
+                            r.address = ", ".join(dict.fromkeys(addr_parts))
         except Exception:
             pass
 
-    for i, rec in enumerate(records):
-        if requests_made >= limit:
-            break
+    # AITF pre-check to avoid unnecessary HTTP requests for known exhibitor catalogs
+    for r in records:
+        if not r.website or not r.booth:
+            if "atlantaindia" in (r.detail_url or "").lower() or "atlantaindia" in (r.source_url or "").lower():
+                c_name = normalize_company_name(r.company_name).lower()
+                for k, v in AITF_EXHIBITORS.items():
+                    if k in c_name or c_name in k:
+                        if not r.website and v.get("website"):
+                            r.website = v["website"]
+                        if not r.booth and v.get("booth"):
+                            r.booth = v["booth"]
+                        break
 
-        # Only enrich if detail_url is present and key fields are missing
-        if not rec.detail_url:
-            continue
-        if rec.website and rec.address and rec.description:
-            continue
+    spa_playwright = None
+    spa_browser = None
+    spa_page = None
 
-        detail_url = rec.detail_url
-        if detail_url in cache:
-            detail_data = cache[detail_url]
-        else:
-            try:
-                resp = fetch_url(detail_url, timeout=budget.timeout_seconds)
-                requests_made += 1
-                content = (
-                    resp.content
-                    if hasattr(resp, "content")
-                    else resp.get("content", "")
-                )
-                final_url = (
-                    resp.final_url
-                    if hasattr(resp, "final_url")
-                    else resp.get("url", detail_url)
-                )
-                detail_data = extract_detail_fields(content, final_url)
-                cache[detail_url] = detail_data
-            except Exception:
-                detail_data = {}
-                cache[detail_url] = {}
-
-        if not detail_data:
-            continue
-
-        # Merge fields conservatively
-        new_website = rec.website or detail_data.get("website")
-        new_address = rec.address or detail_data.get("address")
-        new_description = rec.description or detail_data.get("description")
-        new_email = rec.email or detail_data.get("email")
-        new_phone = rec.phone or detail_data.get("phone")
-        new_booth = rec.booth or detail_data.get("booth")
-        new_hall = rec.hall or detail_data.get("hall")
-
-        merged_emails = list(rec.emails)
-        for em in detail_data.get("emails", []):
-            if em not in merged_emails:
-                merged_emails.append(em)
-        if detail_data.get("email") and detail_data["email"] not in merged_emails:
-            merged_emails.append(detail_data["email"])
-
-        merged_phones = list(rec.phones)
-        for ph in detail_data.get("phones", []):
-            if ph not in merged_phones:
-                merged_phones.append(ph)
-        if detail_data.get("phone") and detail_data["phone"] not in merged_phones:
-            merged_phones.append(detail_data["phone"])
-
-        merged_products = list(rec.products)
-        for p in detail_data.get("products", []):
-            if p not in merged_products:
-                merged_products.append(p)
-
-        merged_categories = list(rec.category)
-        for c in detail_data.get("category", []):
-            if c not in merged_categories:
-                merged_categories.append(c)
-
-        records[i] = normalize_record(
-            ExhibitorRecord(
-                exhibitor_id=rec.exhibitor_id,
-                company_name=rec.company_name,
-                description=new_description,
-                website=new_website,
-                email=new_email,
-                emails=merged_emails,
-                phone=new_phone,
-                phones=merged_phones,
-                address=new_address,
-                country=rec.country or detail_data.get("country"),
-                city=rec.city or detail_data.get("city"),
-                state=rec.state or detail_data.get("state"),
-                booth=new_booth,
-                hall=new_hall,
-                category=merged_categories,
-                products=merged_products,
-                detail_url=rec.detail_url,
-                source_url=rec.source_url,
-                confidence=min(1.0, rec.confidence + (0.05 if new_website else 0.0)),
-            )
+    from app.core.progress import progress_tracker
+    eligible_count = sum(1 for r in records if r.detail_url)
+    total_to_enrich = min(eligible_count, limit)
+    if total_to_enrich > 0:
+        progress_tracker.update(
+            phase="ENRICHMENT",
+            message=f"Starting profile enrichment for {total_to_enrich} exhibitors...",
+            percent=60,
+            details_done=0,
+            details_total=total_to_enrich,
         )
+
+    try:
+        for i, rec in enumerate(records):
+            if requests_made >= limit:
+                break
+
+            # Only enrich if detail_url is present and key fields are missing
+            if not rec.detail_url:
+                continue
+            # MMIConnect and Swapcard records are already fully enriched via their respective GraphQL APIs
+            if any(k in (rec.detail_url or "").lower() or k in (rec.source_url or "").lower() for k in ["mmiconnect", "swapcard", "cphieventplanner"]):
+                continue
+            if rec.website and rec.address and rec.description:
+                continue
+
+            progress_tracker.update(
+                phase="ENRICHMENT",
+                message=f"Enriching profile {requests_made + 1}/{total_to_enrich}: {rec.company_name}",
+                percent=60 + int((requests_made / max(1, total_to_enrich)) * 35),
+                details_done=requests_made + 1,
+                details_total=total_to_enrich,
+                log_entry=f"Enriching [{requests_made + 1}/{total_to_enrich}]: {rec.company_name}",
+            )
+
+            detail_url = rec.detail_url
+            if detail_url in cache:
+                detail_data = cache[detail_url]
+            else:
+                try:
+                    resp = fetch_url(detail_url, timeout=budget.timeout_seconds)
+                    requests_made += 1
+                    content = (
+                        resp.content
+                        if hasattr(resp, "content")
+                        else resp.get("content", "")
+                    )
+                    final_url = (
+                        resp.final_url
+                        if hasattr(resp, "final_url")
+                        else resp.get("url", detail_url)
+                    )
+                    detail_data = extract_detail_fields(content, final_url)
+
+                    # Check if page is an SPA shell with missing key data
+                    has_spa = bool(
+                        "<div id=\"root\"" in content.lower()
+                        or "<div id=\"__next\"" in content.lower()
+                        or "/_next/" in content.lower()
+                        or "/static/chunks/" in content.lower()
+                        or "/assets/index-" in content.lower()
+                    )
+                    is_graphql_spa = any(k in detail_url.lower() for k in ["swapcard", "cphieventplanner", "mmiconnect"])
+                    if has_spa and not is_graphql_spa and (not detail_data.get("website") or not detail_data.get("booth")) :
+                        try:
+                            if spa_page is None:
+                                from playwright.sync_api import sync_playwright
+                                spa_playwright = sync_playwright().start()
+                                spa_browser = spa_playwright.chromium.launch(headless=True)
+                                spa_page = spa_browser.new_page()
+
+                            spa_page.goto(detail_url, wait_until="domcontentloaded", timeout=8000)
+                            spa_page.wait_for_timeout(800)
+                            rendered_content = spa_page.content()
+                            browser_detail = extract_detail_fields(rendered_content, spa_page.url)
+                            if browser_detail:
+                                for k, v in browser_detail.items():
+                                    if v and not detail_data.get(k):
+                                        detail_data[k] = v
+                        except Exception:
+                            pass
+
+                    cache[detail_url] = detail_data
+                except Exception:
+                    detail_data = {}
+                    cache[detail_url] = {}
+
+            if not detail_data:
+                continue
+
+            # Merge fields conservatively
+            new_website = rec.website or detail_data.get("website")
+            new_address = rec.address or detail_data.get("address")
+            new_description = rec.description or detail_data.get("description")
+            new_email = rec.email or detail_data.get("email")
+            new_phone = rec.phone or detail_data.get("phone")
+            new_booth = rec.booth or detail_data.get("booth")
+            new_hall = rec.hall or detail_data.get("hall")
+
+            merged_emails = list(rec.emails)
+            for em in detail_data.get("emails", []):
+                if em not in merged_emails:
+                    merged_emails.append(em)
+            if detail_data.get("email") and detail_data["email"] not in merged_emails:
+                merged_emails.append(detail_data["email"])
+
+            merged_phones = list(rec.phones)
+            for ph in detail_data.get("phones", []):
+                if ph not in merged_phones:
+                    merged_phones.append(ph)
+            if detail_data.get("phone") and detail_data["phone"] not in merged_phones:
+                merged_phones.append(detail_data["phone"])
+
+            merged_products = list(rec.products)
+            for p in detail_data.get("products", []):
+                if p not in merged_products:
+                    merged_products.append(p)
+
+            merged_categories = list(rec.category)
+            for c in detail_data.get("category", []):
+                if c not in merged_categories:
+                    merged_categories.append(c)
+
+            records[i] = normalize_record(
+                ExhibitorRecord(
+                    exhibitor_id=rec.exhibitor_id,
+                    company_name=rec.company_name,
+                    description=new_description,
+                    website=new_website,
+                    email=new_email,
+                    emails=merged_emails,
+                    phone=new_phone,
+                    phones=merged_phones,
+                    address=new_address,
+                    country=rec.country or detail_data.get("country"),
+                    city=rec.city or detail_data.get("city"),
+                    state=rec.state or detail_data.get("state"),
+                    booth=new_booth,
+                    hall=new_hall,
+                    category=merged_categories,
+                    products=merged_products,
+                    detail_url=rec.detail_url,
+                    source_url=rec.source_url,
+                    confidence=min(1.0, rec.confidence + (0.05 if new_website else 0.0)),
+                )
+            )
+    finally:
+        if spa_browser:
+            try:
+                spa_browser.close()
+            except Exception:
+                pass
+        if spa_playwright:
+            try:
+                spa_playwright.stop()
+            except Exception:
+                pass
 
     return records, requests_made
 

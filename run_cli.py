@@ -26,6 +26,7 @@ def main():
     print(f"Records:      {len(result.records)}")
     print(f"Quality:      {result.quality_status} (Score: {result.quality_score:.2f})")
     print(f"Duration:     {result.duration_seconds:.2f}s")
+    print(f"PostgreSQL:   {result.db_status} (New: {result.db_inserted_count}, Updated: {result.db_updated_count}, Linked: {result.db_saved_count}, Rejected: {result.db_rejected_count})")
     if result.errors:
         print(f"Errors:       {result.errors}")
 
@@ -42,6 +43,12 @@ def main():
         json.dump(result.model_dump(mode="json"), f, indent=2, ensure_ascii=False)
 
     print(f"\n[OK] Full results saved to: {out_file.resolve()}")
+
+    # Export Excel (.xlsx) file
+    from app.services.excel_service import ExcelExportService
+    excel_file = out_dir / f"{host}_records.xlsx"
+    ExcelExportService.save_excel_file(result.records, excel_file, job_id=result.job_id)
+    print(f"[OK] Excel spreadsheet saved to: {excel_file.resolve()}")
     if result.records:
         print(f"\nSample Exhibitors:")
         for idx, rec in enumerate(result.records[:3], 1):

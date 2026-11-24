@@ -37,3 +37,17 @@ class ScrapeResult(BaseModel):
 
     started_at: datetime
     finished_at: datetime | None = None
+
+    observability: Optional[dict] = None
+
+    # Database Persistence & Quality Audit fields
+    job_id: Optional[str] = None
+    db_inserted_count: int = 0
+    db_saved_count: int = 0
+    db_updated_count: int = 0
+    db_rejected_count: int = 0
+    db_status: str = "NOT_CONFIGURED"  # SUCCESS | FAILED | DISABLED | NOT_CONFIGURED
+    db_error: Optional[str] = None
+    rejected_records: list[dict] = Field(
+        default_factory=list
+    )
