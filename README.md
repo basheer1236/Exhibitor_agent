@@ -25,18 +25,29 @@ An autonomous, deterministic-first, security-hardened intelligence agent for ext
 
 ## Quick Start (Windows — Double-Click)
 
-### 1. One-Time Setup
-Double-click **`setup.bat`**:
-- Checks for Python (3.10+).
-- Creates the local virtual environment (`.venv`).
-- Installs dependencies from `requirements.txt`.
-- Installs Playwright Chromium browser binaries.
+### 1. Clone the Repository
+```bash
+git clone https://github.com/basheer1236/Exhibitor_agent.git
+cd Exhibitor_agent
+```
 
-### 2. Run Application
+### 2. Add `.env` File
+Place the shared `.env` file directly inside the `Exhibitor_agent\` root folder (containing `ENABLE_DB_PERSISTENCE`, `DATABASE_URL` / PostgreSQL credentials, etc.).
+> **Note (Windows):** Make sure the file is named `.env` and not `.env.txt`.
+
+### 3. One-Time Setup
+Double-click **`setup.bat`**:
+- Checks for Python (**3.10+** on `PATH`).
+- Creates the local virtual environment (`.venv`).
+- Installs all dependencies from `requirements.txt` (including `scrapling`, `fastapi`, `uvicorn`, `psycopg`, `playwright`).
+- Installs Playwright Chromium browser binaries (`playwright install chromium`).
+- Prompts to press any key to launch the dashboard automatically (or you can close it and use `run.bat`).
+
+### 4. Run Application
 Double-click **`run.bat`**:
-- Activates the virtual environment.
+- Uses the `.venv` virtual environment.
 - Starts the FastAPI web server on `http://127.0.0.1:8000`.
-- Automatically opens the web dashboard in your default browser!
+- Automatically opens the web dashboard in your default browser.
 
 ---
 
