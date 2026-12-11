@@ -9,6 +9,7 @@ from typing import Any, Optional
 
 from app.core.contracts import (
     AdaptiveExhibitorRecord,
+    CandidateProvenance,
     EvidenceTier,
     FieldProvenance,
 )
@@ -27,8 +28,10 @@ class APIRecordMapper:
     into AdaptiveExhibitorRecord instances with complete field provenance.
     """
 
-    def __init__(self, source_url: str, is_verified_api: bool = True):
+    def __init__(self, source_url: str, is_verified_api: bool = True, extraction_method: Optional[str] = None):
         self.source_url = source_url
+        self.is_verified_api = is_verified_api
+        self.extraction_method = extraction_method or ("API" if is_verified_api else "UNVERIFIED_API")
         self.evidence_tier = (
             EvidenceTier.TIER_1_VERIFIED_API
             if is_verified_api
@@ -319,4 +322,10 @@ class APIRecordMapper:
             products=products,
             detail_url=detail_url,
             source_url=self.source_url,
+            provenance_context=CandidateProvenance(
+                source_url=self.source_url,
+                extraction_method=self.extraction_method,
+                api_endpoint=self.source_url,
+                is_verified_api=self.is_verified_api,
+            ),
         )

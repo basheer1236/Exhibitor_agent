@@ -17,6 +17,9 @@ def evaluate_extraction_quality(
     expected_records: Optional[int] = None,
     budget_limited: bool = False,
     scrape_error: Optional[str] = None,
+    classification_audit: Optional[list[dict]] = None,
+    review_count: Optional[int] = None,
+    page_verification_confidence: Optional[float] = None,
 ) -> ExtractionQuality:
     """
     Deterministic evaluation of extraction quality, completeness, and status.
@@ -32,6 +35,29 @@ def evaluate_extraction_quality(
     all_issues = []
 
     if total_records == 0:
+        if review_count is not None and review_count > 0:
+            status_reason = scrape_error or (
+                f"{review_count} potential exhibitor candidate(s) held for manual review; "
+                "0 automatically verified KEEP records."
+            )
+            return ExtractionQuality(
+                records_extracted=0,
+                valid_records=0,
+                invalid_records=0,
+                duplicates_removed=duplicates_removed,
+                company_name_coverage=0.0,
+                detail_url_coverage=0.0,
+                website_coverage=0.0,
+                email_coverage=0.0,
+                pagination_completeness=0.0 if (expected_pages and expected_pages > 0) else 1.0,
+                quality_score=0.0,
+                quality_status=QualityStatus.REVIEW_REQUIRED,
+                status_reason=status_reason,
+                validation_issues=all_issues,
+                review_count=review_count,
+                page_verification_confidence=page_verification_confidence,
+            )
+
         status_reason = scrape_error or "No records were extracted."
         return ExtractionQuality(
             records_extracted=0,
@@ -47,6 +73,8 @@ def evaluate_extraction_quality(
             quality_status=QualityStatus.FAILED,
             status_reason=status_reason,
             validation_issues=all_issues,
+            review_count=0,
+            page_verification_confidence=page_verification_confidence,
         )
 
     valid_count = 0
@@ -181,6 +209,39 @@ def evaluate_extraction_quality(
         quality_status = QualityStatus.COMPLETE
         status_reason = "Extraction completed successfully and records passed structural validation."
 
+    verified_exhibitor_count = 0
+    likely_exhibitor_count = 0
+    audit_review_count = 0
+    kept_confidences: list[float] = []
+    if classification_audit:
+        for entry in classification_audit:
+            if not isinstance(entry, dict):
+                continue
+            action = entry.get("action")
+            entity_type = entry.get("entity_type")
+            conf = entry.get("confidence")
+            if action == "KEEP":
+                if isinstance(conf, (int, float)):
+                    kept_confidences.append(float(conf))
+                if entity_type == "VERIFIED_EXHIBITOR" or (isinstance(conf, (int, float)) and float(conf) >= 0.70):
+                    verified_exhibitor_count += 1
+                else:
+                    likely_exhibitor_count += 1
+            elif action == "REVIEW":
+                audit_review_count += 1
+
+    final_review_count = review_count if review_count is not None else audit_review_count
+    identity_confidence_score = (
+        round(sum(kept_confidences) / len(kept_confidences), 4)
+        if kept_confidences
+        else 0.0
+    )
+    final_page_conf = (
+        round(float(page_verification_confidence), 4)
+        if page_verification_confidence is not None
+        else None
+    )
+
     return ExtractionQuality(
         records_extracted=total_records,
         valid_records=valid_count,
@@ -195,4 +256,9 @@ def evaluate_extraction_quality(
         quality_status=quality_status,
         status_reason=status_reason,
         validation_issues=all_issues[:50],  # Cap issues sample
+        identity_confidence_score=identity_confidence_score,
+        verified_exhibitor_count=verified_exhibitor_count,
+        likely_exhibitor_count=likely_exhibitor_count,
+        review_count=final_review_count,
+        page_verification_confidence=final_page_conf,
     )

@@ -304,9 +304,9 @@ def test_8_budget_exhaustion_prevents_browser_escalation():
 def test_9_virtual_scrolling_discovers_additional_exhibitors():
     """9. Virtual scrolling discovering additional exhibitors."""
     coordinator = WorkflowCoordinator("https://example.com")
-    rec1 = ExhibitorRecord(company_name="Static Co", source_url="https://example.com")
-    rec2 = ExhibitorRecord(company_name="Scroll Co 1", source_url="https://example.com")
-    rec3 = ExhibitorRecord(company_name="Scroll Co 2", source_url="https://example.com")
+    rec1 = ExhibitorRecord(company_name="Static Co", booth="A-1", source_url="https://example.com")
+    rec2 = ExhibitorRecord(company_name="Scroll Co 1", booth="A-2", source_url="https://example.com")
+    rec3 = ExhibitorRecord(company_name="Scroll Co 2", booth="A-3", source_url="https://example.com")
 
     coordinator.static_records.append(legacy_to_adaptive(rec1, "https://example.com", EvidenceTier.TIER_3_CONTAINER_DOM))
     coordinator.browser_records.append(legacy_to_adaptive(rec2, "https://example.com", EvidenceTier.TIER_3_CONTAINER_DOM))
@@ -322,8 +322,8 @@ def test_9_virtual_scrolling_discovers_additional_exhibitors():
 def test_10_load_more_discovers_additional_exhibitors():
     """10. Load More discovering additional exhibitors."""
     coordinator = WorkflowCoordinator("https://example.com")
-    rec1 = ExhibitorRecord(company_name="Initial Co", source_url="https://example.com")
-    rec2 = ExhibitorRecord(company_name="Loaded Co", source_url="https://example.com")
+    rec1 = ExhibitorRecord(company_name="Initial Co", booth="L-1", source_url="https://example.com")
+    rec2 = ExhibitorRecord(company_name="Loaded Co", booth="L-2", source_url="https://example.com")
 
     coordinator.static_records.append(legacy_to_adaptive(rec1, "https://example.com", EvidenceTier.TIER_3_CONTAINER_DOM))
     coordinator.browser_records.append(legacy_to_adaptive(rec2, "https://example.com", EvidenceTier.TIER_3_CONTAINER_DOM))
@@ -351,7 +351,7 @@ def test_11_modal_extraction_enriches_representative_exhibitors():
 
 def test_12_browser_failure_preserves_static_and_api_records():
     """12. Browser failure preserving static/API records."""
-    html = """<html><body><a href="/exhibitor/sp">Static Preserved</a>
+    html = """<html><body><table><thead><tr><th>Company</th><th>Booth</th></tr></thead><tbody><tr><td><a href="/exhibitor/sp">Static Preserved</a></td><td>S-1</td></tr></tbody></table>
     <div id="__next"></div><script src="/_next/chunk.js"></script></body></html>"""
     profile = make_profile(html=html, javascript_required=True)
 
@@ -371,7 +371,7 @@ def test_12_browser_failure_preserves_static_and_api_records():
 def test_13_api_failure_preserves_static_records():
     """13. API failure preserving static records."""
     profile = make_profile(
-        html='<html><body><a href="/exhibitor/api-fallback">Fallback Preserved</a></body></html>',
+        html='<html><body><table><thead><tr><th>Company</th><th>Booth</th></tr></thead><tbody><tr><td><a href="/exhibitor/api-fallback">Fallback Preserved</a></td><td>F-1</td></tr></tbody></table></body></html>',
         is_json=False,
     )
     with patch("app.agents.universal_scraper.discover_site", return_value=profile), \
@@ -516,7 +516,7 @@ def test_19_legacy_scrape_budget_normalization():
 
 def test_20_public_scrape_backward_compatibility():
     """20. Public scrape() signature backward compatibility."""
-    html = '<html><body><a href="/exhibitor/1">Legacy Alpha</a></body></html>'
+    html = '<html><body><table><thead><tr><th>Company</th><th>Booth</th></tr></thead><tbody><tr><td><a href="/exhibitor/1">Legacy Alpha</a></td><td>A-1</td></tr></tbody></table></body></html>'
     profile = make_profile(html=html)
     with patch("app.agents.universal_scraper.discover_site", return_value=profile):
         res = scrape("https://example.com/exhibitors")

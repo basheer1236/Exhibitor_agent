@@ -47,6 +47,7 @@ class AdaptivePaginationResult:
     requests_made: int = 0
     status: PaginationStatus = PaginationStatus.COMPLETED_END_OF_COLLECTION
     termination_reason: str = ""
+    expected_total: Optional[int] = None
 
 
 class AdaptiveAPIPaginator:
@@ -87,9 +88,20 @@ class AdaptiveAPIPaginator:
         # Detect pagination parameters
         current_url = endpoint_url
         page_num = 1
-        offset = len(initial_records) if initial_records else 0
+        offset = 0
+        try:
+            parsed_ep = urlparse(endpoint_url)
+            ep_qs = parse_qs(parsed_ep.query, keep_blank_values=True)
+            for off_k in ("offset", "start", "skip"):
+                if off_k in ep_qs and ep_qs[off_k]:
+                    offset = int(ep_qs[off_k][0])
+                    break
+        except (ValueError, TypeError):
+            offset = 0
         cursor_token: Optional[str] = None
         next_link_url: Optional[str] = None
+        last_payload: Any = initial_payload
+        known_total: Optional[int] = self._extract_total_count(initial_payload)
 
         if style == PaginationStyle.NEXT_LINK and initial_payload:
             next_link_url = self._extract_next_link(initial_payload, current_url)
@@ -100,22 +112,35 @@ class AdaptiveAPIPaginator:
         while True:
             # 1. Budget and ceiling checks
             if len(all_records) >= budget.max_records:
+                is_complete = self._has_explicit_completion(
+                    last_payload, style, known_total, len(all_records), next_link_url, cursor_token
+                )
                 return AdaptivePaginationResult(
                     records=all_records[:budget.max_records],
                     pages_fetched=pages_fetched,
                     requests_made=requests_made,
-                    status=PaginationStatus.COMPLETED_END_OF_COLLECTION,
-                    termination_reason="MAX_RECORDS_REACHED",
+                    status=PaginationStatus.COMPLETED_END_OF_COLLECTION if is_complete else PaginationStatus.HALTED_BUDGET_EXHAUSTED,
+                    termination_reason="END_OF_COLLECTION_REACHED" if is_complete else "MAX_RECORDS_REACHED",
+                    expected_total=known_total,
                 )
 
             if pages_fetched >= budget.max_pages:
+                is_complete = self._has_explicit_completion(
+                    last_payload, style, known_total, len(all_records), next_link_url, cursor_token
+                )
                 return AdaptivePaginationResult(
                     records=all_records,
                     pages_fetched=pages_fetched,
                     requests_made=requests_made,
-                    status=PaginationStatus.HALTED_PAGE_LIMIT,
-                    termination_reason=f"MAX_PAGES_REACHED ({pages_fetched}/{budget.max_pages})",
+                    status=PaginationStatus.COMPLETED_END_OF_COLLECTION if is_complete else PaginationStatus.HALTED_PAGE_LIMIT,
+                    termination_reason="END_OF_COLLECTION_REACHED" if is_complete else f"MAX_PAGES_REACHED ({pages_fetched}/{budget.max_pages})",
+                    expected_total=known_total,
                 )
+
+            if pages_fetched > 0 and self._has_explicit_completion(
+                last_payload, style, known_total, len(all_records), next_link_url, cursor_token
+            ):
+                break
 
             # Determine next target URL
             if pages_fetched == 0:
@@ -229,6 +254,10 @@ class AdaptiveAPIPaginator:
 
             all_records.extend(page_records)
             pages_fetched += 1
+            last_payload = payload
+            page_total = self._extract_total_count(payload)
+            if page_total is not None:
+                known_total = page_total
 
             # Prepare next parameters
             if style == PaginationStyle.NEXT_LINK:
@@ -242,7 +271,50 @@ class AdaptiveAPIPaginator:
             requests_made=requests_made,
             status=PaginationStatus.COMPLETED_END_OF_COLLECTION,
             termination_reason="END_OF_COLLECTION_REACHED",
+            expected_total=known_total,
         )
+
+    def _extract_total_count(self, payload: Any) -> Optional[int]:
+        """Extract reliable total record count from API metadata if present."""
+        if not isinstance(payload, dict):
+            return None
+        containers = [payload]
+        for sub in ("pagination", "meta", "page_info", "pageInfo"):
+            if isinstance(payload.get(sub), dict):
+                containers.append(payload[sub])
+        for container in containers:
+            for key in ("total", "total_count", "totalCount", "total_records", "totalRecords", "total_results", "totalResults", "nbHits"):
+                val = container.get(key)
+                if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                    return val
+        return None
+
+    def _has_explicit_completion(
+        self,
+        payload: Any,
+        style: PaginationStyle,
+        total_count: Optional[int],
+        collected_count: int,
+        next_link_url: Optional[str],
+        cursor_token: Optional[str],
+    ) -> bool:
+        """Return True only when reliable API metadata indicates the collection ended."""
+        if isinstance(payload, dict):
+            containers = [payload]
+            for sub in ("pagination", "meta", "page_info", "pageInfo"):
+                if isinstance(payload.get(sub), dict):
+                    containers.append(payload[sub])
+            for container in containers:
+                for flag in ("has_more", "hasMore", "hasNextPage", "has_next"):
+                    if container.get(flag) is False:
+                        return True
+        if style == PaginationStyle.NEXT_LINK and payload is not None and next_link_url is None:
+            return True
+        if style == PaginationStyle.CURSOR and payload is not None and cursor_token is None:
+            return True
+        if total_count is not None and collected_count >= total_count:
+            return True
+        return False
 
     def _extract_records_from_payload(self, payload: Any, collection_key: Optional[str]) -> list[dict[str, Any]]:
         """Extract array of entity dictionaries from payload."""
@@ -264,10 +336,16 @@ class AdaptiveAPIPaginator:
         if not isinstance(payload, dict):
             return None
 
+        containers = [payload]
+        for sub in ("pagination", "meta", "page_info", "pageInfo"):
+            if isinstance(payload.get(sub), dict):
+                containers.append(payload[sub])
+
         # Direct next keys
-        for nk in ["next", "next_url", "next_page_url", "nextpage", "@odata.nextlink"]:
-            if nk in payload and isinstance(payload[nk], str) and payload[nk].strip():
-                return urljoin(current_url, payload[nk].strip())
+        for container in containers:
+            for nk in ["next", "next_url", "nextUrl", "next_page_url", "nextPageUrl", "nextpage", "nextPage", "@odata.nextlink", "@odata.nextLink"]:
+                if nk in container and isinstance(container[nk], str) and container[nk].strip():
+                    return urljoin(current_url, container[nk].strip())
 
         # HAL links: _links.next.href
         if "_links" in payload and isinstance(payload["_links"], dict):
@@ -288,15 +366,21 @@ class AdaptiveAPIPaginator:
         if not isinstance(payload, dict):
             return None
 
-        for ck in ["cursor", "nextcursor", "next_cursor", "token", "next_token", "continuationtoken"]:
-            if ck in payload and payload[ck]:
-                return str(payload[ck]).strip()
+        containers = [payload]
+        for sub in ("pagination", "meta", "page_info", "pageInfo"):
+            if isinstance(payload.get(sub), dict):
+                containers.append(payload[sub])
 
-        # Nested pagination cursor: pagination.cursor
-        if "pagination" in payload and isinstance(payload["pagination"], dict):
-            for ck in ["cursor", "next_cursor"]:
-                if ck in payload["pagination"] and payload["pagination"][ck]:
-                    return str(payload["pagination"][ck]).strip()
+        for container in containers:
+            for ck in [
+                "nextcursor", "nextCursor", "next_cursor",
+                "nexttoken", "nextToken", "next_token",
+                "continuationtoken", "continuationToken",
+                "endcursor", "endCursor",
+                "cursor", "token", "after",
+            ]:
+                if ck in container and container[ck]:
+                    return str(container[ck]).strip()
 
         return None
 
@@ -331,7 +415,7 @@ class AdaptiveAPIPaginator:
         query = parse_qs(parsed.query, keep_blank_values=True)
 
         param = "cursor"
-        for p in ["cursor", "token", "after", "continuation"]:
+        for p in ["cursor", "token", "after", "continuation", "pageToken", "next_token", "next_cursor"]:
             if p in query:
                 param = p
                 break

@@ -136,10 +136,12 @@ def test_pagination_parameter_not_changing_records_halts_early(monkeypatch):
     <html><body>
     <article class="exhibitor-card">
         <h2>Static Company</h2>
+        <span>Booth B-10</span>
         <a href="https://static.com">Website</a>
     </article>
     <article class="exhibitor-card">
         <h2>Fixed Vendor</h2>
+        <span>Booth B-20</span>
         <a href="https://vendor.com">Website</a>
     </article>
     <a href="https://example.com/exhibitors?page=2">Next</a>

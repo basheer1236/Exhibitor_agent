@@ -32,7 +32,12 @@ NON_EXHIBITOR_KEYS = {
 }
 
 
-def _is_exhibitor_dict_list(dicts: list[dict]) -> bool:
+def _is_exhibitor_dict_list(
+    dicts: list[dict],
+    source_list_id: int | None = None,
+    seen_config_ids: set[int] | None = None,
+    config_filtered_count: list[int] | None = None,
+) -> bool:
     if not dicts:
         return False
     # If all items are schema.org navigation/metadata types (like ListItem in BreadcrumbList)
@@ -42,11 +47,50 @@ def _is_exhibitor_dict_list(dicts: list[dict]) -> bool:
     filter_only_keys = {"hasresults", "label", "id", "sortkey", "count", "selected"}
     if all(set(k.lower() for k in d.keys()).issubset(filter_only_keys) for d in dicts):
         return False
+    # If all items contain taxonomy/category identifiers (WordPress terms, categories, dropdowns)
+    taxonomy_term_keys = {"term_id", "term_taxonomy_id", "taxonomy", "cat_id", "category_id"}
+    if all(any(k.lower() in taxonomy_term_keys for k in d.keys()) for d in dicts):
+        # Reject unless they also explicitly have company/stand evidence
+        company_evidence = {"booth", "stand", "stall", "hall", "company_name", "company", "exhibitor", "post_title", "stand_number"}
+        if not any(any(k.lower() in company_evidence for k in d.keys()) for d in dicts):
+            return False
+    # If all items are country/geo lookup records (iso2, iso3, phonecode, dial_code, or {id, name, code})
+    geo_lookup_keys = {"iso2", "iso3", "iso_code", "phonecode", "phone_code", "dial_code", "alpha2", "alpha3", "country_code"}
+    geo_only_keys = {"id", "name", "code", "iso2", "iso3", "phonecode", "dial_code", "flag", "emoji", "currency"}
+    if all(any(k.lower() in geo_lookup_keys for k in d.keys()) for d in dicts):
+        company_evidence = {"booth", "stand", "stall", "hall", "company_name", "company", "exhibitor", "post_title", "stand_number", "website"}
+        if not any(any(k.lower() in company_evidence for k in d.keys()) for d in dicts):
+            return False
+    if all(set(k.lower() for k in d.keys()).issubset(geo_only_keys) for d in dicts) and len(dicts) >= 50:
+        return False
+    # Reject UI theme / embedded-service configuration arrays lacking exhibitor attributes
+    from app.discovery.api_verifier import is_ui_config_collection
+    if is_ui_config_collection(dicts):
+        if config_filtered_count is not None:
+            if seen_config_ids is None or source_list_id is None or source_list_id not in seen_config_ids:
+                if seen_config_ids is not None and source_list_id is not None:
+                    seen_config_ids.add(source_list_id)
+                config_filtered_count[0] += len(dicts)
+        return False
     return True
 
 
 def find_record_collection(
     payload: Any,
+    config_filtered_count: list[int] | None = None,
+) -> list[dict]:
+    seen_config_ids: set[int] = set()
+    return _find_record_collection_impl(
+        payload,
+        seen_config_ids=seen_config_ids,
+        config_filtered_count=config_filtered_count,
+    )
+
+
+def _find_record_collection_impl(
+    payload: Any,
+    seen_config_ids: set[int],
+    config_filtered_count: list[int] | None = None,
 ) -> list[dict]:
 
     # Case 1:
@@ -57,7 +101,12 @@ def find_record_collection(
             for item in payload
             if isinstance(item, dict)
         ]
-        if direct and _is_exhibitor_dict_list(direct):
+        if direct and _is_exhibitor_dict_list(
+            direct,
+            source_list_id=id(payload),
+            seen_config_ids=seen_config_ids,
+            config_filtered_count=config_filtered_count,
+        ):
             return direct
 
         # Handle nested lists / multi-result datasets: e.g. [[{...}, {...}], []]
@@ -68,7 +117,12 @@ def find_record_collection(
         if candidate_lists:
             best_list = max(candidate_lists, key=lambda s: sum(1 for x in s if isinstance(x, dict)))
             res = [item for item in best_list if isinstance(item, dict)]
-            if _is_exhibitor_dict_list(res):
+            if _is_exhibitor_dict_list(
+                res,
+                source_list_id=id(best_list),
+                seen_config_ids=seen_config_ids,
+                config_filtered_count=config_filtered_count,
+            ):
                 return res
 
     # Case 2:
@@ -79,7 +133,12 @@ def find_record_collection(
             value = payload.get(key)
             if isinstance(value, list):
                 dicts = [item for item in value if isinstance(item, dict)]
-                if dicts and _is_exhibitor_dict_list(dicts):
+                if dicts and _is_exhibitor_dict_list(
+                    dicts,
+                    source_list_id=id(value),
+                    seen_config_ids=seen_config_ids,
+                    config_filtered_count=config_filtered_count,
+                ):
                     return dicts
 
         # Check common wrapper keys (e.g. payload["result"]["hits"])
@@ -90,7 +149,12 @@ def find_record_collection(
                     value = sub.get(key)
                     if isinstance(value, list):
                         dicts = [item for item in value if isinstance(item, dict)]
-                        if dicts and _is_exhibitor_dict_list(dicts):
+                        if dicts and _is_exhibitor_dict_list(
+                            dicts,
+                            source_list_id=id(value),
+                            seen_config_ids=seen_config_ids,
+                            config_filtered_count=config_filtered_count,
+                        ):
                             return dicts
 
         # Fallback: inspect any key containing a list of dicts
@@ -99,10 +163,19 @@ def find_record_collection(
                 continue
             if isinstance(value, list):
                 dicts = [item for item in value if isinstance(item, dict)]
-                if dicts and _is_exhibitor_dict_list(dicts):
+                if dicts and _is_exhibitor_dict_list(
+                    dicts,
+                    source_list_id=id(value),
+                    seen_config_ids=seen_config_ids,
+                    config_filtered_count=config_filtered_count,
+                ):
                     return dicts
             elif isinstance(value, dict):
-                sub_dicts = find_record_collection(value)
+                sub_dicts = _find_record_collection_impl(
+                    value,
+                    seen_config_ids=seen_config_ids,
+                    config_filtered_count=config_filtered_count,
+                )
                 if sub_dicts:
                     return sub_dicts
 

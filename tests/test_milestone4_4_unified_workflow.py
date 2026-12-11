@@ -238,7 +238,7 @@ def test_9_asset_budget_exhaustion_stops_browser_asset_loading():
 
 def test_10_browser_launch_failure_preserves_static_api_records():
     """10. Browser launch failure preserves static/API records."""
-    html = """<html><body><a href="/exhibitor/sp">Static Preserved</a>
+    html = """<html><body><table><thead><tr><th>Company</th><th>Booth</th></tr></thead><tbody><tr><td><a href="/exhibitor/sp">Static Preserved</a></td><td>S-1</td></tr></tbody></table>
     <div id="__next"></div><script src="/_next/chunk.js"></script></body></html>"""
     profile = make_profile(html=html, javascript_required=True)
 
@@ -269,13 +269,13 @@ def test_11_api_pagination_failure_preserves_partial_results():
 
 def test_12_browser_crash_preserves_previously_extracted_records():
     """12. Browser crash preserves previously extracted records."""
-    html = "<html><body><a href='/exhibitor/pre'>Pre Crash Co</a><div id='root'></div><script src='a.js'></script></body></html>"
+    html = "<html><body><table><thead><tr><th>Company</th><th>Booth</th></tr></thead><tbody><tr><td><a href='/exhibitor/pre'>Pre Crash Co</a></td><td>P-1</td></tr></tbody></table><div id='root'></div><script src='a.js'></script></body></html>"
     profile = make_profile(html=html, javascript_required=True)
     with patch("app.agents.universal_scraper.discover_site", return_value=profile):
         coordinator = WorkflowCoordinator("https://example.com/exhibitors")
         def crashing_run_phase_3(result, decision):
             coordinator.browser_records.append(
-                legacy_to_adaptive(ExhibitorRecord(company_name="Mid Crash Co", source_url="https://example.com"), "https://example.com")
+                legacy_to_adaptive(ExhibitorRecord(company_name="Mid Crash Co", booth="M-2", source_url="https://example.com"), "https://example.com")
             )
             raise RuntimeError("Browser process terminated unexpectedly")
         coordinator._run_phase_3 = crashing_run_phase_3

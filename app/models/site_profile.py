@@ -53,3 +53,7 @@ class SiteProfile(BaseModel):
 
     # General classification
     site_type: Optional[str] = None
+
+    # Phase 1: Access & Page-level directory verification
+    access_verification: Optional[dict] = None
+    page_verification: Optional[dict] = None

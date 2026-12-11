@@ -6,6 +6,7 @@ and validates genuine exhibitor collections while rejecting facets, navigation, 
 
 from dataclasses import dataclass, field
 import json
+import re
 from typing import Any, Optional
 from urllib.parse import urlparse
 
@@ -57,6 +58,93 @@ EXHIBITION_ATTRIBUTE_KEYS = {
     "s", "h", "w", "wd", "l",
 }
 
+EXHIBITOR_SPECIFIC_IDENTITY_KEYS = {
+    "company", "company_name", "companyname", "exhibitor",
+    "exhibitor_name", "exhibitorname", "vendor", "stallcompanyname",
+}
+
+UI_CONFIG_KEYS = {
+    "color", "colour", "hex", "rgb", "rgba", "font", "fontsize", "fontfamily",
+    "background", "foreground", "theme", "styling", "css", "style", "branding",
+    "token", "defaultvalue", "contrast", "embeddedservice", "chat", "widget",
+    "tooltip", "placeholder", "consent", "optanon", "cookie", "gdpr", "ccpa", "duaa",
+}
+
+UI_CONFIG_NAME_RE = re.compile(
+    r"^(?:input|fab|header|footer|nav|btn|button|bg|fg|primary|secondary|tertiary|"
+    r"accent|border|font|text|icon|avatar|badge|modal|dialog|tooltip|scrollbar|"
+    r"card|banner|logo)[A-Z][A-Za-z0-9_]*$"
+)
+
+UI_CONFIG_VALUE_TOKENS = frozenset({
+    "height", "width", "font", "alert", "color", "colour", "theme",
+    "background", "foreground", "border", "radius", "padding", "margin",
+    "opacity", "shadow", "zindex", "breakpoint", "header", "footer", "fab",
+    "button", "input", "primary", "secondary", "tertiary", "accent",
+    "contrast", "icon", "avatar", "logo", "banner", "modal", "dialog",
+    "tooltip", "scrollbar", "chat", "widget", "default", "layout",
+    "orientation", "vertical", "horizontal", "light", "dark",
+})
+
+EXPLICIT_EXHIBITOR_EVIDENCE_KEYS = frozenset({
+    "booth", "stand", "stall", "hall", "pavilion", "stand_number", "booth_number",
+    "company_name", "companyname", "company", "exhibitor", "exhibitor_name",
+    "exhibitorname", "post_title", "stallcompanyname", "website", "email", "phone",
+    "address", "description",
+})
+
+_UI_VALUE_NAME_KEYS = frozenset({
+    "name", "key", "id", "label", "type", "token", "setting", "property", "field",
+})
+
+
+def is_ui_config_item(item: dict[str, Any]) -> bool:
+    """Return True if a single dict represents a UI theme / embedded-service config entry."""
+    if not isinstance(item, dict) or not item:
+        return False
+    keys_lower = {str(k).lower() for k in item.keys()}
+    if keys_lower & EXPLICIT_EXHIBITOR_EVIDENCE_KEYS:
+        return False
+
+    if any(
+        k in UI_CONFIG_KEYS
+        or any(tok in k for tok in ("color", "colour", "theme", "font", "background", "foreground", "embeddedservice", "styling"))
+        for k in keys_lower
+    ):
+        return True
+
+    for k, v in item.items():
+        if not isinstance(v, str):
+            continue
+        vs = v.strip()
+        if not vs:
+            continue
+        vl = vs.lower()
+        kl = str(k).lower()
+        if kl in _UI_VALUE_NAME_KEYS:
+            if vl in UI_CONFIG_VALUE_TOKENS or UI_CONFIG_NAME_RE.match(vs):
+                return True
+        if vl.startswith("#") and len(vl) in (4, 7, 9):
+            return True
+        if vl.startswith(("rgb(", "rgba(", "hsl(", "hsla(")):
+            return True
+    return False
+
+
+def is_ui_config_collection(dicts: list[dict[str, Any]]) -> bool:
+    """Return True if a list of dicts is a configuration-only UI/theme collection."""
+    if not dicts:
+        return False
+    sample = [d for d in dicts[:15] if isinstance(d, dict)]
+    if not sample:
+        return False
+    if any({str(k).lower() for k in d.keys()} & EXPLICIT_EXHIBITOR_EVIDENCE_KEYS for d in sample):
+        return False
+    config_hits = sum(1 for d in sample if is_ui_config_item(d))
+    if len(sample) == 1:
+        return config_hits == 1
+    return config_hits >= 2 and (config_hits / len(sample)) >= 0.4
+
 
 @dataclass
 class CollectionVerificationResult:
@@ -64,6 +152,8 @@ class CollectionVerificationResult:
     endpoint_url: str
     collection_key: Optional[str] = None
     records_sample: list[dict[str, Any]] = field(default_factory=list)
+    initial_records: list[dict[str, Any]] = field(default_factory=list)
+    initial_payload: Optional[Any] = None
     total_count: Optional[int] = None
     pagination_style: Optional[str] = None
     rejection_reason: Optional[str] = None
@@ -233,6 +323,8 @@ class CollectionVerifier:
                     endpoint_url=endpoint_url,
                     collection_key=collection_key,
                     records_sample=items[:5],
+                    initial_records=list(items),
+                    initial_payload=payload,
                     total_count=total_count,
                     pagination_style=pagination_style,
                 )
@@ -256,15 +348,22 @@ class CollectionVerifier:
         if all(set(k.lower() for k in d.keys()).issubset(FILTER_ONLY_KEYS) for d in items):
             return False
 
-        # Affirmative check 1: Identity Density (>= 70% of items must contain a valid company name)
+        # Affirmative check 1: Identity Density (>= 65% of items must contain a valid company name)
         sample = items[:15]
         valid_identity_count = 0
+        extracted_names: list[str] = []
+        has_exhibitor_specific_key = False
         for item in sample:
             found_name = False
             for k, v in item.items():
-                if k.lower() in COMPANY_IDENTITY_KEYS and isinstance(v, str):
-                    if _is_valid_company_name(v.strip()):
+                kl = k.lower()
+                if kl in COMPANY_IDENTITY_KEYS and isinstance(v, str):
+                    stripped = v.strip()
+                    if _is_valid_company_name(stripped):
                         found_name = True
+                        extracted_names.append(stripped)
+                        if kl in EXHIBITOR_SPECIFIC_IDENTITY_KEYS:
+                            has_exhibitor_specific_key = True
                         break
             if found_name:
                 valid_identity_count += 1
@@ -277,7 +376,30 @@ class CollectionVerifier:
             any(k.lower() in EXHIBITION_ATTRIBUTE_KEYS for k in item.keys())
             for item in sample
         )
-        return has_business_attrs or len(items) >= 2
+
+        # Reject generic lookup / dropdown / UI-config / consent datasets
+        item_keys = set()
+        for item in sample:
+            item_keys.update(str(k).lower() for k in item.keys())
+        if item_keys.issubset({
+            "id", "name", "value", "text", "label", "code", "key", "type",
+            "default", "defaultvalue", "enabled", "disabled", "visible", "hidden",
+            "order", "sort", "state_id", "city_id", "country_id",
+        }):
+            return False
+
+        if not has_business_attrs:
+            if any(
+                k in UI_CONFIG_KEYS or "color" in k or "theme" in k or "font" in k or "background" in k or "foreground" in k
+                for k in item_keys
+            ):
+                return False
+            if extracted_names:
+                ui_token_hits = sum(1 for n in extracted_names if UI_CONFIG_NAME_RE.match(n))
+                if (ui_token_hits / len(extracted_names)) >= 0.4:
+                    return False
+
+        return has_business_attrs or has_exhibitor_specific_key
 
     def _infer_pagination(self, payload: Any, endpoint_url: str, items_count: int = 0) -> tuple[str, Optional[int]]:
         """Infer pagination style and total records count from payload metadata and URL query."""
@@ -286,23 +408,50 @@ class CollectionVerifier:
 
         total_count = None
         if isinstance(payload, dict):
-            for tk in ["total", "totalrecords", "total_count", "totalcount", "total_records", "count", "filtered"]:
-                if tk in payload and isinstance(payload[tk], int):
-                    total_count = payload[tk]
+            containers = [payload]
+            for sub in ("pagination", "meta", "metaData", "metadata", "page_info", "pageInfo"):
+                if isinstance(payload.get(sub), dict):
+                    containers.append(payload[sub])
+
+            for container in containers:
+                for tk in ["total", "totalrecords", "totalRecords", "total_count", "totalCount", "total_records", "total_results", "totalResults", "nbHits", "count", "filtered"]:
+                    if tk in container and isinstance(container[tk], int) and not isinstance(container[tk], bool):
+                        total_count = container[tk]
+                        break
+                if total_count is not None:
                     break
 
             if total_count is not None and items_count >= total_count:
                 return "NONE", total_count
 
-            # Check next-link
-            for nk in ["next", "next_url", "nextpage", "next_page_url", "@odata.nextlink"]:
-                if nk in payload and isinstance(payload[nk], str) and payload[nk].strip():
+            # Check next-link (top-level + HAL + JSON:API + nested metadata)
+            for container in containers:
+                for nk in ["next", "next_url", "nextUrl", "nextpage", "nextPage", "next_page_url", "nextPageUrl", "@odata.nextlink", "@odata.nextLink"]:
+                    if nk in container and isinstance(container[nk], str) and container[nk].strip():
+                        return "NEXT_LINK", total_count
+            if isinstance(payload.get("_links"), dict):
+                next_obj = payload["_links"].get("next")
+                if isinstance(next_obj, dict) and isinstance(next_obj.get("href"), str) and next_obj["href"].strip():
+                    return "NEXT_LINK", total_count
+            if isinstance(payload.get("links"), dict):
+                next_val = payload["links"].get("next")
+                if isinstance(next_val, str) and next_val.strip():
                     return "NEXT_LINK", total_count
 
             # Check cursor
-            for ck in ["cursor", "nextcursor", "next_cursor", "token", "after"]:
-                if ck in payload and payload[ck]:
-                    return "CURSOR", total_count
+            for container in containers:
+                for ck in ["cursor", "nextcursor", "nextCursor", "next_cursor", "nexttoken", "nextToken", "next_token", "continuationtoken", "continuationToken", "endcursor", "endCursor", "token", "after"]:
+                    if ck in container and container[ck]:
+                        return "CURSOR", total_count
+
+            # Check explicit completion boolean
+            for container in containers:
+                for flag in ("has_more", "hasMore", "hasNextPage", "has_next"):
+                    if container.get(flag) is False:
+                        return "NONE", total_count
+
+        if any(p in query_str for p in ["cursor=", "after=", "pagetoken=", "next_cursor=", "continuation=", "token="]):
+            return "CURSOR", total_count
 
         if any(p in query_str for p in ["offset=", "start=", "skip="]):
             return "OFFSET", total_count

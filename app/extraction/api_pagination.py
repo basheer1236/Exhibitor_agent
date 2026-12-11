@@ -57,10 +57,55 @@ def determine_api_pagination(
 
     recognized_page_params = ["page", "pageNumber", "pageIndex"]
     recognized_offset_params = ["offset", "start"]
-    all_recognized = recognized_page_params + recognized_offset_params
+    recognized_cursor_params = ["cursor", "after", "pageToken", "next_token", "next_cursor", "continuation", "token"]
+    all_recognized = recognized_page_params + recognized_offset_params + recognized_cursor_params
 
     # 1. Deterministic parameter selection based on evidence
     parameter = None
+    pagination_style = "PAGE_NUMBER"
+    next_link_url = None
+    cursor_token = None
+
+    # Check payload for explicit next-link / cursor before falling back
+    if isinstance(initial_payload, dict):
+        containers = [initial_payload]
+        for sub in ("pagination", "metaData", "metadata", "meta", "page_info", "pageInfo"):
+            if isinstance(initial_payload.get(sub), dict):
+                containers.append(initial_payload[sub])
+
+        for container in containers:
+            for nk in ("next", "next_url", "nextUrl", "nextpage", "nextPage", "next_page_url", "nextPageUrl", "@odata.nextlink", "@odata.nextLink"):
+                if isinstance(container.get(nk), str) and container[nk].strip():
+                    next_link_url = container[nk].strip()
+                    pagination_style = "NEXT_LINK"
+                    break
+            if next_link_url:
+                break
+        if not next_link_url and isinstance(initial_payload.get("_links"), dict):
+            nxt = initial_payload["_links"].get("next")
+            if isinstance(nxt, dict) and isinstance(nxt.get("href"), str) and nxt["href"].strip():
+                next_link_url = nxt["href"].strip()
+                pagination_style = "NEXT_LINK"
+        if not next_link_url and isinstance(initial_payload.get("links"), dict):
+            nxt = initial_payload["links"].get("next")
+            if isinstance(nxt, str) and nxt.strip():
+                next_link_url = nxt.strip()
+                pagination_style = "NEXT_LINK"
+
+        if not next_link_url:
+            for container in containers:
+                for ck in (
+                    "nextcursor", "nextCursor", "next_cursor",
+                    "nexttoken", "nextToken", "next_token",
+                    "continuationtoken", "continuationToken",
+                    "endcursor", "endCursor", "cursor", "after",
+                ):
+                    if container.get(ck):
+                        cursor_token = str(container[ck]).strip()
+                        pagination_style = "CURSOR"
+                        break
+                if cursor_token:
+                    break
 
     # Evidence A: Existing URL query parameters
     for param in all_recognized:
@@ -87,16 +132,25 @@ def determine_api_pagination(
             meta = initial_payload
 
     if not parameter and isinstance(meta, dict):
-        for param in all_recognized:
-            if param in meta:
-                parameter = param
-                break
+        # DataTables serverSide response format
+        if "recordsTotal" in meta or "recordsFiltered" in meta or "draw" in meta:
+            parameter = "start"
+        else:
+            for param in all_recognized:
+                if param in meta:
+                    parameter = param
+                    break
 
     # Evidence D: Deterministic fallback
     if not parameter:
         parameter = "page"
 
     is_offset = parameter in recognized_offset_params
+    if pagination_style == "PAGE_NUMBER":
+        if is_offset:
+            pagination_style = "OFFSET"
+        elif parameter in recognized_cursor_params:
+            pagination_style = "CURSOR"
 
     # 2. Derive step (for offset-based pagination)
     step = 1
@@ -166,6 +220,8 @@ def determine_api_pagination(
                 or meta.get("totalRecords")
                 or meta.get("TotalRecords")
                 or meta.get("total_records")
+                or meta.get("recordsTotal")
+                or meta.get("recordsFiltered")
                 or meta.get("totalCount")
                 or meta.get("total_count")
                 or meta.get("hitsTotal")
@@ -221,6 +277,9 @@ def determine_api_pagination(
         "total_pages": total_pages,
         "is_offset": is_offset,
         "is_zero_based": is_zero_based,
+        "pagination_style": pagination_style,
+        "next_link_url": next_link_url,
+        "cursor_token": cursor_token,
     }
 
 

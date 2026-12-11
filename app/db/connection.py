@@ -63,11 +63,21 @@ class DatabaseManager:
                     self.settings.database,
                     self.settings.schema_name,
                 )
+            # Add TCP keepalives to prevent serverless Neon / AWS proxy idle disconnects
+            keepalive_conninfo = pinned_conninfo
+            if "keepalives" not in keepalive_conninfo:
+                if "?" in keepalive_conninfo:
+                    keepalive_conninfo = f"{keepalive_conninfo}&keepalives=1&keepalives_idle=20&keepalives_interval=5&keepalives_count=3"
+                else:
+                    keepalive_conninfo = f"{keepalive_conninfo} keepalives=1 keepalives_idle=20 keepalives_interval=5 keepalives_count=3"
+
             self._pool = ConnectionPool(
-                conninfo=pinned_conninfo,
-                min_size=self.settings.min_pool_size,
+                conninfo=keepalive_conninfo,
+                min_size=0,
                 max_size=self.settings.max_pool_size,
                 timeout=self.settings.connect_timeout,
+                max_idle=20.0,
+                check=ConnectionPool.check_connection,
                 open=True,
                 kwargs={"row_factory": dict_row},
             )

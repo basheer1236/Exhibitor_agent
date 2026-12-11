@@ -177,6 +177,7 @@ def test_workflow_coordinator_phase4_partitions_rejected_records():
     # Inject mock reconciled records: one valid, two invalid
     valid_record = ExhibitorRecord(
         company_name="Valid BioTech Corp",
+        booth="B-101",
         website="https://validbiotech.com",
         source_url="https://example.com/exhibitors",
     )

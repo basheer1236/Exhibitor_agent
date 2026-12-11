@@ -42,15 +42,19 @@ def discover_site(url: str) -> SiteProfile:
         if hasattr(response, "content")
         else (response.get("content", "") if isinstance(response, dict) else "")
     )
+    if isinstance(raw_content, bytes):
+        raw_str = raw_content[:2000].decode("utf-8", errors="ignore").lower()
+    else:
+        raw_str = str(raw_content)[:2000].lower()
 
     is_html = (
         "text/html" in content_type
-        or "<html" in raw_content[:1000].lower()
-        or "<!doctype html" in raw_content[:1000].lower()
+        or "<html" in raw_str
+        or "<!doctype html" in raw_str
     )
     is_json = (
         "application/json" in content_type
-        or (raw_content.strip().startswith(("{", "[")) and raw_content.strip().endswith(("}", "]")))
+        or (raw_str.strip().startswith(("{", "[")) and raw_str.strip().endswith(("}", "]")))
     )
 
     profile = SiteProfile(
@@ -331,5 +335,29 @@ def discover_site(url: str) -> SiteProfile:
         profile.site_type = (
             "UNKNOWN"
         )
+
+    # -----------------------------------------
+    # 13. ACCESS & DIRECTORY PAGE VERIFICATION
+    # -----------------------------------------
+    from app.discovery.page_verifier import verify_page_access, verify_directory_page
+
+    access_res = verify_page_access(
+        status_code=profile.status_code,
+        html=html if isinstance(html, str) else "",
+        url=base_url,
+    )
+    profile.access_verification = access_res.to_dict()
+
+    if access_res.is_accessible:
+        page_res = verify_directory_page(
+            html=html if isinstance(html, str) else "",
+            url=base_url,
+            title=html_info.get("title", ""),
+            headings=html_info.get("headings", []),
+            meta_description=html_info.get("meta_description", ""),
+            api_candidates=[c.url for c in profile.api_candidates],
+            detail_links=profile.detail_links,
+        )
+        profile.page_verification = page_res.to_dict()
 
     return profile

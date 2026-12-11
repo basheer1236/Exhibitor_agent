@@ -47,6 +47,10 @@ CONFIG_KEYWORDS = {
     "config", "settings", "options", "preferences", "i18n", "locales",
     "translation", "translations", "theme", "auth", "session", "token",
     "tokens", "featureflags", "flags", "env", "manifest",
+    "cities", "city", "states", "state", "countries", "country",
+    "provinces", "province", "districts", "district", "postal",
+    "pincode", "zipcode", "zipcodes", "locations", "geo",
+    "currencies", "currency", "languages", "language", "timezones",
 }
 
 EXHIBITOR_PATH_TOKENS = {

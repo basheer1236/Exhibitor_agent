@@ -63,7 +63,10 @@ class ResponseTooLargeError(HTTPClientError):
 
 class HTTPStatusError(HTTPClientError):
     """Raised when an HTTP response indicates a 4xx or 5xx client/server error."""
-    pass
+
+    def __init__(self, message: str, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 # --------------------------------------------------
@@ -137,7 +140,7 @@ class FetchResponse:
 
     def raise_for_status(self) -> None:
         if not self.ok:
-            raise HTTPStatusError(f"HTTP {self.status_code} error")
+            raise HTTPStatusError(f"HTTP {self.status_code} error", status_code=self.status_code)
 
     def json(self) -> Any:
         import json
@@ -865,7 +868,7 @@ def fetch_url(
             try:
                 response.raise_for_status()
             except requests.HTTPError as exc:
-                raise HTTPStatusError(f"HTTP {response.status_code} error: {exc}") from exc
+                raise HTTPStatusError(f"HTTP {response.status_code} error: {exc}", status_code=response.status_code) from exc
 
         return FetchResponse(
             requested_url=url,
@@ -918,7 +921,7 @@ def fetch_url(
         try:
             raw_resp.raise_for_status()
         except requests.HTTPError as exc:
-            raise HTTPStatusError(f"HTTP {raw_resp.status_code} error: {exc}") from exc
+            raise HTTPStatusError(f"HTTP {raw_resp.status_code} error: {exc}", status_code=raw_resp.status_code) from exc
 
     raw_bytes = raw_resp.content
     encoding = raw_resp.encoding or "utf-8"

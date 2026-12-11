@@ -93,9 +93,29 @@ def analyze_html(html: str, base_url: str):
         if script.get("src")
     ]
 
+    # -----------------------------------------
+    # PAGE METADATA (TITLE, HEADINGS, META)
+    # -----------------------------------------
+    title_tag = soup.find("title")
+    title = title_tag.get_text(" ", strip=True) if title_tag else ""
+
+    headings = [
+        h.get_text(" ", strip=True)
+        for h in soup.find_all(["h1", "h2", "h3"])
+        if h.get_text(" ", strip=True)
+    ]
+
+    meta_desc = ""
+    meta_tag = soup.find("meta", attrs={"name": lambda v: v and v.lower() == "description"})
+    if meta_tag and meta_tag.get("content"):
+        meta_desc = str(meta_tag["content"]).strip()
+
     return {
         "iframe_urls": iframe_urls,
         "links": links,
         "scripts": scripts,
         "has_iframe": len(iframe_urls) > 0,
+        "title": title,
+        "headings": headings,
+        "meta_description": meta_desc,
     }

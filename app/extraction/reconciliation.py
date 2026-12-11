@@ -176,35 +176,133 @@ class ReconciliationEngine:
         self,
         primary_records: list[AdaptiveExhibitorRecord],
         secondary_records: list[AdaptiveExhibitorRecord],
+        submitted_url: Optional[str] = None,
     ) -> list[ReconciledRecord]:
         """
-        Merge primary and secondary record sets.
-        Operation is deterministic and commutative across identical tiers.
+        Merge primary and secondary record sets using indexed O(N) average-case identity lookup.
+        Operation is deterministic and preserves all exact match_decision() conflict guards.
+        When submitted_url is provided (same scrape job), performs a controlled
+        cross-source merge between unambiguous 1-to-1 primary and secondary groups
+        whose source hosts differ (e.g. external API host vs. directory page host),
+        provided exhibitor_id and booth do not conflict.
         """
+        primary_count = len(primary_records)
         all_inputs = list(primary_records) + list(secondary_records)
         reconciled_groups: list[ReconciledRecord] = []
+        group_keys: list[ExhibitorIdentityKey] = []
+        group_is_primary: list[bool] = []
 
-        for candidate in all_inputs:
+        has_large_verified_primary = primary_count >= 20 and any(
+            r.company_name.evidence_tier == EvidenceTier.TIER_1_VERIFIED_API
+            for r in primary_records[:10]
+        )
+
+        # Indexes mapping normalized strong/compound keys -> group indices
+        by_ns_id: dict[tuple[str, str], list[int]] = {}
+        by_ns_booth: dict[tuple[str, str], list[int]] = {}
+        by_ns_name: dict[tuple[str, str], list[int]] = {}
+        by_ns_hall: dict[tuple[str, str], list[int]] = {}
+        by_ns_hall_nobooth: dict[tuple[str, str], list[int]] = {}
+        by_ns_hall_token: dict[tuple[str, str, str], list[int]] = {}
+        _HALL_TOKEN_STOPWORDS = frozenset({
+            "ltd", "inc", "corp", "llc", "llp", "co", "pvt", "gmbh",
+            "company", "limited", "group", "industries", "industrial",
+            "solutions", "services", "technologies", "international", "global",
+        })
+
+        def _index_group(grp_idx: int, g_key: ExhibitorIdentityKey) -> None:
+            ns = g_key.event_namespace.lower()
+            if g_key.exhibitor_id:
+                eid_k = (ns, g_key.exhibitor_id.strip().lower())
+                lst = by_ns_id.setdefault(eid_k, [])
+                if grp_idx not in lst:
+                    lst.append(grp_idx)
+            has_b = bool(g_key.booth and g_key.booth.strip())
+            if has_b:
+                b_k = (ns, g_key.booth.strip().lower())
+                lst = by_ns_booth.setdefault(b_k, [])
+                if grp_idx not in lst:
+                    lst.append(grp_idx)
+            norm_n = g_key.normalized_name.strip().lower()
+            if norm_n:
+                n_k = (ns, norm_n)
+                lst = by_ns_name.setdefault(n_k, [])
+                if grp_idx not in lst:
+                    lst.append(grp_idx)
+            if g_key.hall:
+                h_str = g_key.hall.strip().lower()
+                h_k = (ns, h_str)
+                lst = by_ns_hall.setdefault(h_k, [])
+                if grp_idx not in lst:
+                    lst.append(grp_idx)
+                if not has_b:
+                    nb_lst = by_ns_hall_nobooth.setdefault(h_k, [])
+                    if grp_idx not in nb_lst:
+                        nb_lst.append(grp_idx)
+                for tok in norm_n.split():
+                    if len(tok) >= 2 and tok not in _HALL_TOKEN_STOPWORDS:
+                        t_lst = by_ns_hall_token.setdefault((ns, h_str, tok), [])
+                        if grp_idx not in t_lst:
+                            t_lst.append(grp_idx)
+
+        key_computations = 0
+        candidate_comparisons = 0
+
+        for idx, candidate in enumerate(all_inputs):
             c_key = extract_identity_key(candidate)
-            matched_group = None
+            key_computations += 1
 
-            for group in reconciled_groups:
-                g_key = extract_identity_key(group.record)
-                decision = c_key.match_decision(g_key)
+            ns = c_key.event_namespace.lower()
+            candidate_indices: set[int] = set()
+            if c_key.exhibitor_id:
+                candidate_indices.update(by_ns_id.get((ns, c_key.exhibitor_id.strip().lower()), ()))
+            has_c_booth = bool(c_key.booth and c_key.booth.strip())
+            if has_c_booth:
+                candidate_indices.update(by_ns_booth.get((ns, c_key.booth.strip().lower()), ()))
+            norm_n = c_key.normalized_name.strip().lower()
+            if norm_n:
+                candidate_indices.update(by_ns_name.get((ns, norm_n), ()))
+            if c_key.hall:
+                h_str = c_key.hall.strip().lower()
+                h_k = (ns, h_str)
+                if has_c_booth:
+                    # A candidate with a booth can only merge via hall against groups lacking a booth
+                    # (matching-booth groups are already found via by_ns_booth; matching-ID via by_ns_id)
+                    nb_bucket = by_ns_hall_nobooth.get(h_k, ())
+                    if len(nb_bucket) <= 50:
+                        candidate_indices.update(nb_bucket)
+                else:
+                    hall_bucket = by_ns_hall.get(h_k, ())
+                    if len(hall_bucket) <= 50:
+                        candidate_indices.update(hall_bucket)
+                    else:
+                        toks = [t for t in norm_n.split() if len(t) >= 2 and t not in _HALL_TOKEN_STOPWORDS]
+                        tok_buckets = [by_ns_hall_token.get((ns, h_str, t), ()) for t in toks]
+                        non_empty = [b for b in tok_buckets if b]
+                        if non_empty:
+                            # Inspect only the smallest distinctive token bucket to stay O(1)
+                            candidate_indices.update(min(non_empty, key=len))
+
+            matched_idx: Optional[int] = None
+            for grp_idx in sorted(candidate_indices):
+                candidate_comparisons += 1
+                decision = c_key.match_decision(group_keys[grp_idx])
                 if decision == "MERGE":
-                    matched_group = group
+                    matched_idx = grp_idx
                     break
 
-            if matched_group:
-                # Merge candidate into existing group
+            if matched_idx is not None:
+                matched_group = reconciled_groups[matched_idx]
                 self._merge_into_group(matched_group, candidate)
+                new_g_key = extract_identity_key(matched_group.record)
+                key_computations += 1
+                if new_g_key != group_keys[matched_idx]:
+                    group_keys[matched_idx] = new_g_key
+                    _index_group(matched_idx, new_g_key)
             else:
                 # If primary dataset is an established verified collection (e.g. >= 20 Tier 1 records),
                 # secondary candidates must have affirmative exhibitor evidence (booth or hall) to be admitted as new entities
-                is_from_secondary = candidate in secondary_records and candidate not in primary_records
-                has_large_verified_primary = len(primary_records) >= 20 and any(
-                    r.company_name.evidence_tier == EvidenceTier.TIER_1_VERIFIED_API for r in primary_records[:10]
-                )
+                is_from_secondary = idx >= primary_count
                 if is_from_secondary and has_large_verified_primary:
                     has_booth = bool(candidate.booth and candidate.booth.value)
                     has_hall = bool(candidate.hall and candidate.hall.value)
@@ -212,10 +310,79 @@ class ReconciliationEngine:
                         # Reject loose website navigation/footer link that leaked into secondary records
                         continue
 
-                # Create a new reconciled group
+                new_idx = len(reconciled_groups)
                 reconciled_groups.append(ReconciledRecord(record=candidate))
+                group_keys.append(c_key)
+                group_is_primary.append(idx < primary_count)
+                _index_group(new_idx, c_key)
+
+        self.last_reconciliation_stats = {
+            "input_candidates": len(all_inputs),
+            "groups_created": len(reconciled_groups),
+            "key_computations": key_computations,
+            "candidate_comparisons": candidate_comparisons,
+        }
+
+        if submitted_url:
+            reconciled_groups = self._reconcile_cross_source_groups(
+                reconciled_groups,
+                group_is_primary,
+            )
 
         return reconciled_groups
+
+    def _reconcile_cross_source_groups(
+        self,
+        groups: list[ReconciledRecord],
+        group_is_primary: list[bool],
+    ) -> list[ReconciledRecord]:
+        """Merge unambiguous 1-to-1 primary and secondary groups from different hosts."""
+        primary_by_name: dict[str, list[ReconciledRecord]] = {}
+        secondary_by_name: dict[str, list[ReconciledRecord]] = {}
+
+        for grp, is_pri in zip(groups, group_is_primary):
+            norm_name = normalize_company_name(str(grp.record.company_name.value or "").strip()).lower()
+            if not norm_name:
+                continue
+            if is_pri:
+                primary_by_name.setdefault(norm_name, []).append(grp)
+            else:
+                secondary_by_name.setdefault(norm_name, []).append(grp)
+
+        merged_secondary_ids: set[int] = set()
+        for norm_name, sec_list in secondary_by_name.items():
+            pri_list = primary_by_name.get(norm_name)
+            if not pri_list or len(pri_list) != 1 or len(sec_list) != 1:
+                continue
+
+            pri_grp = pri_list[0]
+            sec_grp = sec_list[0]
+
+            pri_id = str(pri_grp.record.exhibitor_id or "").strip().lower()
+            sec_id = str(sec_grp.record.exhibitor_id or "").strip().lower()
+            if pri_id and sec_id and pri_id != sec_id:
+                continue
+
+            pri_booth = (
+                str(pri_grp.record.booth.value).strip().lower()
+                if pri_grp.record.booth and pri_grp.record.booth.value
+                else ""
+            )
+            sec_booth = (
+                str(sec_grp.record.booth.value).strip().lower()
+                if sec_grp.record.booth and sec_grp.record.booth.value
+                else ""
+            )
+            if pri_booth and sec_booth and pri_booth != sec_booth:
+                continue
+
+            self._merge_into_group(pri_grp, sec_grp.record)
+            merged_secondary_ids.add(id(sec_grp))
+
+        if not merged_secondary_ids:
+            return groups
+
+        return [grp for grp in groups if id(grp) not in merged_secondary_ids]
 
     def _merge_into_group(
         self,
@@ -263,6 +430,22 @@ class ReconciliationEngine:
         for prod in incoming.products:
             if prod not in base.products:
                 base.products.append(prod)
+
+        # 5. Preserve candidate provenance & merged_from without overwriting primary identity
+        inc_prov = getattr(incoming, "provenance_context", None)
+        if inc_prov is not None:
+            if getattr(base, "provenance_context", None) is None:
+                base.provenance_context = inc_prov
+            else:
+                summary = inc_prov.to_summary()
+                existing_ids = {s.candidate_id for s in base.provenance_context.merged_from}
+                if summary.candidate_id != base.provenance_context.candidate_id and summary.candidate_id not in existing_ids:
+                    base.provenance_context.merged_from.append(summary)
+                    existing_ids.add(summary.candidate_id)
+                for m in inc_prov.merged_from:
+                    if m.candidate_id != base.provenance_context.candidate_id and m.candidate_id not in existing_ids:
+                        base.provenance_context.merged_from.append(m)
+                        existing_ids.add(m.candidate_id)
 
     def _reconcile_field_provenance(
         self,

@@ -19,7 +19,9 @@ API_PATTERNS = [
     r"(?:exhibitor|company|vendor|directory|participant)listhandler",
     r"/wp-json/",
     r"/(?:custom)?api/",
-    r"exhi?bitor(?:s)?[-_]?(?:list|data|directory|search|catalog)",
+    r"exhi?bitor(?:s)?[-_]?(?:list|data|directory|search|catalog|datatable|table|dt|detail|grid)",
+    r"(?:get|fetch)[-_]?(?:exhibitor|company|vendor)s?",
+    r"search[-_]?(?:companies|exhibitors|vendors)",
     r"[?&](?:embed_data|data_url|api_data|get_data|action)=[^&]+",
     r"embed_data",
 ]
@@ -27,7 +29,11 @@ API_PATTERNS = [
 UNRELATED_KEYWORDS = {
     "analytics", "tracking", "telemetry", "metric", "metrics",
     "config", "configuration", "settings", "options",
-    "debug", "flags", "featureflags", "tokens", "auth", "session"
+    "debug", "flags", "featureflags", "tokens", "auth", "session",
+    "cities", "city", "states", "state", "countries", "country",
+    "provinces", "province", "districts", "district", "locations",
+    "geo", "postal", "pincode", "zipcode", "zipcodes", "currencies",
+    "currency", "languages", "language", "timezones", "timezone",
 }
 
 EXHIBITOR_KEYS = {
@@ -114,16 +120,27 @@ def find_api_candidates(
             candidates.add(full_url)
 
     # --------------------------------------------------
-    # 3b. Find variables assigned to data/api URLs in scripts
+    # 3b. Find variables assigned to data/api URLs in scripts & DataTables configs
     # --------------------------------------------------
     script_vars = re.findall(
-        r'(?i)(?:const|let|var)\s+(?:dataUrl|data_url|apiUrl|api_url|endpointUrl|endpoint_url|sourceUrl|source_url|exhibitorUrl|exhibitor_url)\s*=\s*[\x22\x27]([^\x22\x27]+)[\x22\x27]',
+        r'(?i)(?:const|let|var)\s+(?:dataUrl|data_url|apiUrl|api_url|endpointUrl|endpoint_url|sourceUrl|source_url|exhibitorUrl|exhibitor_url|apiEndpoint\w*|ajaxUrl|ajax_url)\s*=\s*[\x22\x27]([^\x22\x27]+)[\x22\x27]',
         html,
     )
     for var_url in script_vars:
         clean_var = var_url.strip()
         if clean_var:
             full_url = urljoin(base_url, clean_var)
+            candidates.add(full_url)
+
+    # DataTables AJAX endpoints
+    dt_matches = re.findall(
+        r"""(?i)["']?ajax["']?\s*:\s*\{[^}]*?["']?url["']?\s*:\s*["']([^"']+)["']""",
+        html,
+    )
+    for dt_url in dt_matches:
+        clean_dt = dt_url.strip()
+        if clean_dt and not clean_dt.startswith("#"):
+            full_url = urljoin(base_url, clean_dt)
             candidates.add(full_url)
 
     # --------------------------------------------------
@@ -179,6 +196,14 @@ def looks_like_api(url: str) -> bool:
 
     # Ignore generic WordPress root index or oembed endpoints that contain no exhibitor data
     if clean_path.endswith("/wp-json") or clean_path.endswith("/wp-json/") or "/wp-json/oembed" in url_lower:
+        return False
+
+    # Ignore geographical / location / country / city dropdown lookup datasets (both .json and REST endpoints)
+    if re.search(r"(?i)(?:^|/)(?:state[_-]?cities|cities|states|countries|provinces|districts|postal|zipcodes?)(?:\.json|/|$)", clean_path):
+        return False
+
+    # Ignore auth, registration, file upload, and debug-log endpoints
+    if re.search(r"(?i)(?:/auth/|/upload|/debug-log/|registration)", clean_path):
         return False
 
     return any(
@@ -374,6 +399,18 @@ def evaluate_api_payload(payload: Any, url: str) -> dict:
     website_coverage = sum(1 for r in useful_records if r.website) / useful_count
     booth_coverage = sum(1 for r in useful_records if r.booth or r.hall) / useful_count
     contact_coverage = sum(1 for r in useful_records if r.email or r.phone) / useful_count
+
+    # Reject lookup / dropdown tables (e.g. state_cities.json where objects only have id & name/label without exhibitor metadata)
+    field_keys = {str(k).lower() for k in dict_items[0].keys()}
+    if field_keys.issubset({"id", "name", "value", "text", "label", "code", "key", "state_id", "city_id", "country_id"}):
+        if booth_coverage == 0.0 and website_coverage == 0.0 and detail_coverage == 0.0 and contact_coverage == 0.0:
+            return {
+                "valid_exhibitor_api": False,
+                "score": 0.0,
+                "reason": "Payload is a generic form/dropdown lookup dataset (only id/name/code fields, zero exhibitor metadata)",
+                "useful_records": 0,
+                "records": [],
+            }
 
     has_pagination_evidence = False
     if isinstance(payload, dict):

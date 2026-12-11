@@ -29,8 +29,14 @@ def test_iframe_html_extraction(monkeypatch):
                 "content": """
                 <html>
                     <body>
-                        <a href="/exhibitor/acme">ACME Corp</a>
-                        <a href="/exhibitor/beta">Beta Corp</a>
+                        <div class="exhibitor-card">
+                            <a href="/exhibitor/acme">ACME Corp</a>
+                            <span>Booth A-1</span>
+                        </div>
+                        <div class="exhibitor-card">
+                            <a href="/exhibitor/beta">Beta Corp</a>
+                            <span>Booth B-2</span>
+                        </div>
                     </body>
                 </html>
                 """,
@@ -107,7 +113,13 @@ def test_iframe_html_with_pagination(monkeypatch):
                 "content": """
                 <html>
                     <body>
-                        <a href="/exhibitor/1">Company One</a>
+                        <table>
+                            <thead><tr><th>Company</th><th>Booth</th></tr></thead>
+                            <tbody><tr>
+                                <td><a href="/exhibitor/1">Company One</a></td>
+                                <td>C-1</td>
+                            </tr></tbody>
+                        </table>
                         <a href="https://example.com/iframe_list?page=2">Next Page</a>
                     </body>
                 </html>
@@ -119,7 +131,7 @@ def test_iframe_html_with_pagination(monkeypatch):
         if "page=2" in url:
             return MockHTTPResponse(
                 status_code=200,
-                text="<html><body><a href='/exhibitor/2'>Company Two</a></body></html>",
+                text="<html><body><table><thead><tr><th>Company</th><th>Booth</th></tr></thead><tbody><tr><td><a href='/exhibitor/2'>Company Two</a></td><td>C-2</td></tr></tbody></table></body></html>",
                 url=url,
             )
         return MockHTTPResponse(status_code=404, text="", url=url)

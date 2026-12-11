@@ -116,7 +116,7 @@ def _paginate_html(
             fetch_kwargs = {}
             if path_pattern is not None:
                 fetch_kwargs["path_pattern"] = path_pattern
-            if total_pages is not None:
+            if total_pages is not None and signal.get("type") != "link_parameter":
                 fetch_kwargs["total_pages"] = total_pages
             if step > 1:
                 fetch_kwargs["step"] = step
@@ -179,6 +179,7 @@ def _execute_browser_strategy(
     result: ScrapeResult,
     budget: ScrapeBudget,
     browser_client: Optional[BrowserClient] = None,
+    job_id: Optional[str] = None,
 ) -> None:
     result.browser_used = True
     if not result.fallback_reason:
@@ -380,13 +381,22 @@ def _execute_browser_strategy(
                         fetch_kwargs["step"] = step
                     if signal.get("additional_query_params"):
                         fetch_kwargs["additional_query_params"] = signal["additional_query_params"]
-                    for page_dict in fetch_pages(
-                        render_result.final_url,
-                        parameter,
-                        start_page=2,
-                        budget=budget,
-                        **fetch_kwargs,
-                    ):
+                    try:
+                        pages_gen = fetch_pages(
+                            render_result.final_url,
+                            parameter,
+                            start_page=2,
+                            budget=budget,
+                            **fetch_kwargs,
+                        )
+                    except TypeError:
+                        pages_gen = fetch_pages(
+                            render_result.final_url,
+                            parameter,
+                            start_page=2,
+                            budget=budget,
+                        )
+                    for page_dict in pages_gen:
                         page_records = extract_html_records(
                             page_dict["content"],
                             page_dict["url"],
@@ -417,6 +427,7 @@ def _execute_browser_strategy(
                             pages_scraped=result.pages_scraped,
                             records_found=len(result.records),
                             log_entry=f"Page {result.pages_scraped}: +{len(new_records)} exhibitors (Total: {len(result.records)})",
+                            job_id=job_id,
                         )
                         if len(result.records) >= budget.max_records:
                             break
@@ -1064,16 +1075,18 @@ def scrape(
     if budget is None:
         budget = ScrapeBudget()
 
+    effective_job_id = job_id or str(uuid.uuid4())
+
     from app.agents.workflow_coordinator import WorkflowCoordinator
     coordinator = WorkflowCoordinator(
         url=url,
         budget=budget,
         browser_client=browser_client,
+        job_id=effective_job_id,
     )
     result = coordinator.run()
 
     # Assign persistent job identifier
-    effective_job_id = job_id or str(uuid.uuid4())
     result.job_id = effective_job_id
 
     # Persist scraping execution, master entities, and rejected audit trail
@@ -1103,17 +1116,21 @@ def _legacy_scrape(
     url: str,
     browser_client: Optional[BrowserClient] = None,
     budget: Optional[ScrapeBudget] = None,
+    job_id: Optional[str] = None,
 ) -> ScrapeResult:
 
+    import uuid
     started_at = datetime.now(timezone.utc)
     if budget is None:
         budget = ScrapeBudget()
 
+    effective_job_id = job_id or str(uuid.uuid4())
     expected_pages: Optional[int] = None
     expected_records: Optional[int] = None
     budget_limited: bool = False
 
     result = ScrapeResult(
+        job_id=effective_job_id,
         source_url=url,
         final_url=url,
         started_at=started_at,
@@ -1552,6 +1569,7 @@ def _legacy_scrape(
                                 result,
                                 budget,
                                 browser_client,
+                                job_id=effective_job_id,
                             )
 
         elif strategy == "BROWSER":
@@ -1562,6 +1580,7 @@ def _legacy_scrape(
                 result,
                 budget,
                 browser_client,
+                job_id=effective_job_id,
             )
 
         elif strategy in {"GRAPHQL_API", "DETAIL_PAGE"}:
@@ -1591,6 +1610,7 @@ def _legacy_scrape(
                 result,
                 budget,
                 browser_client,
+                job_id=effective_job_id,
             )
             if result.records:
                 result.success = True

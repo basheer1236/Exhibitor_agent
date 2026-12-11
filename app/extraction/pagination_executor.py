@@ -10,7 +10,7 @@ from app.models.scrape_budget import ScrapeBudget
 def build_page_url(
     url: str,
     parameter: str,
-    value: int,
+    value: int | str,
     path_pattern: str | None = None,
     additional_query_params: dict[str, str] | None = None,
 ) -> str:
@@ -75,6 +75,8 @@ def fetch_pages(
     total_pages: int | None = None,
     step: int = 1,
     additional_query_params: dict[str, str] | None = None,
+    next_url: str | None = None,
+    letters: list[str] | None = None,
 ) -> Iterator[dict]:
 
     if budget is None:
@@ -83,6 +85,128 @@ def fetch_pages(
     requests_made = 0
     seen_content_hashes: set[str] = set()
     previous_page_url = None
+
+    def _do_get(target_url: str):
+        if requests.get is not _ORIGINAL_REQUESTS_GET:
+            return requests.get(
+                target_url,
+                timeout=budget.timeout_seconds,
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/120.0.0.0 Safari/537.36"
+                    ),
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language": "en-US,en;q=0.9",
+                },
+            )
+        from app.discovery.http import fetch_url
+        return fetch_url(
+            target_url,
+            timeout=budget.timeout_seconds,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/120.0.0.0 Safari/537.36"
+                ),
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+        )
+
+    # Mode A: Explicit rel="next" link following
+    if parameter == "__rel_next__":
+        from bs4 import BeautifulSoup
+        from urllib.parse import urljoin
+        base_host = urlparse(url).netloc.lower()
+        curr_next = next_url
+        seen_urls: set[str] = {url}
+        page_num = start_page
+        while curr_next and len(seen_urls) <= budget.max_pages and requests_made < budget.max_requests:
+            if curr_next in seen_urls:
+                break
+            try:
+                from app.guardrails.url import validate_url
+                validate_url(curr_next)
+            except Exception:
+                break
+            seen_urls.add(curr_next)
+            try:
+                response = _do_get(curr_next)
+            except Exception:
+                break
+            requests_made += 1
+            if not response.ok:
+                break
+            content = response.text.strip()
+            if not content:
+                break
+            content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            if content_hash in seen_content_hashes:
+                break
+            seen_content_hashes.add(content_hash)
+
+            yield {
+                "page": page_num,
+                "url": curr_next,
+                "status_code": response.status_code,
+                "content": content,
+            }
+            page_num += 1
+
+            soup = BeautifulSoup(content, "html.parser")
+            rel_tag = soup.find(["a", "link"], rel=lambda r: r and ("next" in r if isinstance(r, list) else "next" in str(r).lower().split()))
+            if rel_tag and rel_tag.get("href"):
+                cand_next = urljoin(curr_next, str(rel_tag["href"]).strip())
+                ch = urlparse(cand_next).netloc.lower()
+                curr_next = cand_next if (not ch or not base_host or ch == base_host) else None
+            else:
+                curr_next = None
+        return
+
+    # Mode B: Alphabetical A-Z pagination
+    if letters:
+        for idx, letter in enumerate(letters[: budget.max_pages], start=1):
+            if requests_made >= budget.max_requests:
+                break
+            page_url = build_page_url(
+                url,
+                parameter,
+                letter,
+                path_pattern=path_pattern,
+                additional_query_params=additional_query_params,
+            )
+            if page_url == url or page_url == previous_page_url:
+                continue
+            previous_page_url = page_url
+            try:
+                from app.guardrails.url import validate_url
+                validate_url(page_url)
+            except Exception:
+                break
+            try:
+                response = _do_get(page_url)
+            except Exception:
+                break
+            requests_made += 1
+            if not response.ok:
+                break
+            content = response.text.strip()
+            if not content:
+                continue
+            content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            if content_hash in seen_content_hashes:
+                continue
+            seen_content_hashes.add(content_hash)
+            yield {
+                "page": idx + 1,
+                "url": page_url,
+                "status_code": response.status_code,
+                "content": content,
+            }
+        return
 
     for page_number in range(
         start_page,

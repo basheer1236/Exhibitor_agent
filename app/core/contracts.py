@@ -6,11 +6,118 @@ Provides field-level provenance while preserving 100% interoperability with Exhi
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Optional
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse, parse_qsl, urlencode
+import uuid
 
 from pydantic import BaseModel, Field, field_validator
 
 from app.models.exhibitor import ExhibitorRecord
+
+_SENSITIVE_QUERY_KEYS = {
+    "token", "access_token", "apikey", "api_key", "key",
+    "secret", "auth", "authorization", "session", "session_id", "password", "passwd",
+}
+
+
+def sanitize_endpoint_url(url: Optional[str]) -> Optional[str]:
+    """Strip userinfo and redact sensitive query parameters from endpoint URLs."""
+    if not url or not isinstance(url, str):
+        return None
+    raw = url.strip()
+    if not raw:
+        return None
+    try:
+        parsed = urlparse(raw)
+        # Strip userinfo (user:pass@host -> host)
+        netloc = parsed.netloc
+        if "@" in netloc:
+            netloc = netloc.split("@", 1)[1]
+        # Redact sensitive query parameters
+        if parsed.query:
+            pairs = parse_qsl(parsed.query, keep_blank_values=True)
+            sanitized_pairs = [
+                (k, "[REDACTED]" if k.lower() in _SENSITIVE_QUERY_KEYS else v)
+                for k, v in pairs
+            ]
+            new_query = urlencode(sanitized_pairs)
+        else:
+            new_query = ""
+        return urlunparse((parsed.scheme, netloc, parsed.path, parsed.params, new_query, parsed.fragment))
+    except Exception:
+        return raw
+
+
+class ProvenanceSummary(BaseModel):
+    """Typed provenance summary for merged/reconciled candidates."""
+    candidate_id: str
+    source_url: str
+    extraction_method: str
+    container_tag: Optional[str] = None
+    container_classes: list[str] = Field(default_factory=list)
+    api_endpoint: Optional[str] = None
+    is_verified_api: bool = False
+    pagination_page: Optional[int] = None
+
+
+class CandidateProvenance(BaseModel):
+    """
+    Candidate-level DOM & API provenance model attached to AdaptiveExhibitorRecord.
+    Preserves full extraction context for deterministic classification without
+    altering the 19-field ExhibitorRecord contract.
+    """
+    candidate_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    source_url: str
+    extraction_method: str = "UNKNOWN"
+
+    # DOM context (optional — None/[] for API records)
+    container_tag: Optional[str] = None
+    container_classes: list[str] = Field(default_factory=list)
+    ancestor_classes: list[str] = Field(default_factory=list)
+    ancestor_ids: list[str] = Field(default_factory=list)
+    nearest_heading: Optional[str] = None
+    surrounding_text: Optional[str] = None
+    table_headers: list[str] = Field(default_factory=list)
+    row_index: Optional[int] = None
+    card_index: Optional[int] = None
+
+    # Pagination & Modal context (optional)
+    pagination_page: Optional[int] = None
+    modal_parent_candidate_id: Optional[str] = None
+    modal_context: Optional[str] = None
+
+    # API context (optional — None/False for DOM records)
+    api_endpoint: Optional[str] = None
+    is_verified_api: bool = False
+
+    # Merged provenance entries
+    merged_from: list[ProvenanceSummary] = Field(default_factory=list)
+
+    @field_validator("surrounding_text", "modal_context", mode="before")
+    @classmethod
+    def truncate_text_evidence(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        text = " ".join(str(v).split())
+        if len(text) > 300:
+            return text[:297] + "..."
+        return text if text else None
+
+    @field_validator("api_endpoint", mode="before")
+    @classmethod
+    def sanitize_api_url(cls, v: Optional[str]) -> Optional[str]:
+        return sanitize_endpoint_url(v)
+
+    def to_summary(self) -> ProvenanceSummary:
+        return ProvenanceSummary(
+            candidate_id=self.candidate_id,
+            source_url=self.source_url,
+            extraction_method=self.extraction_method,
+            container_tag=self.container_tag,
+            container_classes=list(self.container_classes),
+            api_endpoint=self.api_endpoint,
+            is_verified_api=self.is_verified_api,
+            pagination_page=self.pagination_page,
+        )
 
 
 class EvidenceTier(str, Enum):
@@ -199,6 +306,7 @@ class AdaptiveExhibitorRecord(BaseModel):
     products: list[str] = Field(default_factory=list)
     detail_url: Optional[str] = None
     source_url: str
+    provenance_context: Optional[CandidateProvenance] = None
 
     def to_legacy_record(self) -> ExhibitorRecord:
         """

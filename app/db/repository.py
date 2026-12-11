@@ -36,6 +36,24 @@ from app.models.scrape_result import ScrapeResult
 
 logger = logging.getLogger(__name__)
 
+_JOB_UUID_NAMESPACE = uuid.UUID("a17e2c90-4b1e-5d6f-9c8a-0e3f4a5b6c7d")
+
+
+def to_db_job_uuid(job_id: str) -> str:
+    """
+    Deterministically map an external job_id (e.g. 'my-job-1' or a 32-char hex UUID)
+    to a valid PostgreSQL UUID string for scrape_jobs.id.
+    Valid UUID strings are preserved as their canonical UUID representation;
+    custom strings use deterministic UUIDv5 so retries and hydration resolve identically.
+    """
+    raw = str(job_id or "").strip()
+    if not raw:
+        return str(uuid.uuid4())
+    try:
+        return str(uuid.UUID(raw))
+    except (ValueError, AttributeError, TypeError):
+        return str(uuid.uuid5(_JOB_UUID_NAMESPACE, raw))
+
 
 @dataclass
 class PersistenceResult:
@@ -188,101 +206,128 @@ class ExhibitorPostgresRepository:
 
         rejected = rejected_records or []
         total_extracted = len(valid_records) + len(rejected)
+        db_job_id = to_db_job_uuid(job_id)
+        obs_payload = dict(observability or {})
+        obs_payload.setdefault("external_job_id", str(job_id))
 
-        try:
-            # Ensure schema exists before write
-            self.db_manager.initialize_schema()
+        max_attempts = 2
+        for attempt in range(1, max_attempts + 1):
+            try:
+                # Ensure schema exists before write
+                self.db_manager.initialize_schema()
 
-            with self.db_manager.connection() as conn:
-                with conn.transaction():
-                    with conn.cursor() as cur:
-                        # 1. Create Scrape Job
-                        self._insert_scrape_job(
-                            cur,
-                            job_id=job_id,
-                            source_url=source_url,
-                            final_url=final_url,
-                            strategy=strategy,
-                            success=success,
-                            total_extracted=total_extracted,
-                            records_rejected=len(rejected),
-                            pages_scraped=pages_scraped,
-                            requests_made=requests_made,
-                            duplicates_removed=duplicates_removed,
-                            duration_seconds=duration_seconds,
-                            quality_status=quality_status,
-                            quality_score=quality_score,
-                            errors=errors or [],
-                            observability=observability or {},
-                            created_at=started_at or datetime.now(timezone.utc),
-                            finished_at=finished_at or datetime.now(timezone.utc),
-                        )
+                with self.db_manager.connection() as conn:
+                    with conn.transaction():
+                        with conn.cursor() as cur:
+                            # 1. Create Scrape Job
+                            self._insert_scrape_job(
+                                cur,
+                                job_id=db_job_id,
+                                source_url=source_url,
+                                final_url=final_url,
+                                strategy=strategy,
+                                success=success,
+                                total_extracted=total_extracted,
+                                records_rejected=len(rejected),
+                                pages_scraped=pages_scraped,
+                                requests_made=requests_made,
+                                duplicates_removed=duplicates_removed,
+                                duration_seconds=duration_seconds,
+                                quality_status=quality_status,
+                                quality_score=quality_score,
+                                errors=errors or [],
+                                observability=obs_payload,
+                                created_at=started_at or datetime.now(timezone.utc),
+                                finished_at=finished_at or datetime.now(timezone.utc),
+                            )
 
-                        # 2. Upsert Master Exhibitor Records & Determine Inserted vs. Updated
-                        inserted_cnt, updated_cnt, master_mappings = self._upsert_exhibitors(
-                            cur,
-                            job_id=job_id,
-                            records=valid_records,
-                        )
+                            # 2. Upsert Master Exhibitor Records & Determine Inserted vs. Updated
+                            inserted_cnt, updated_cnt, master_mappings = self._upsert_exhibitors(
+                                cur,
+                                job_id=db_job_id,
+                                records=valid_records,
+                            )
 
-                        # 3. Create scrape_job_exhibitors History Links
-                        linked_cnt = self._create_job_exhibitor_links(
-                            cur,
-                            job_id=job_id,
-                            records=valid_records,
-                            master_mappings=master_mappings,
-                        )
+                            # 3. Create scrape_job_exhibitors History Links
+                            linked_cnt = self._create_job_exhibitor_links(
+                                cur,
+                                job_id=db_job_id,
+                                records=valid_records,
+                                master_mappings=master_mappings,
+                            )
 
-                        # 4. Insert Rejected Records for Auditability
-                        rejected_cnt = self._insert_rejected_records(
-                            cur,
-                            job_id=job_id,
-                            rejected_records=rejected,
-                        )
+                            # 4. Insert Rejected Records for Auditability (idempotent per job_id)
+                            rejected_cnt = self._insert_rejected_records(
+                                cur,
+                                job_id=db_job_id,
+                                rejected_records=rejected,
+                            )
 
-                        # 5. Update Scrape Job counts
-                        cur.execute(
-                            """
-                            UPDATE exhibitor_scraper.scrape_jobs
-                            SET records_saved = %s,
-                                records_rejected = %s
-                            WHERE id = %s;
-                            """,
-                            (linked_cnt, rejected_cnt, job_id),
-                        )
+                            # 5. Update Scrape Job counts
+                            cur.execute(
+                                """
+                                UPDATE exhibitor_scraper.scrape_jobs
+                                SET records_saved = %s,
+                                    records_rejected = %s
+                                WHERE id = %s;
+                                """,
+                                (linked_cnt, rejected_cnt, db_job_id),
+                            )
 
-            logger.info(
-                "Persisted job %s to PostgreSQL: %d inserted, %d updated, %d linked, %d rejected",
-                job_id,
-                inserted_cnt,
-                updated_cnt,
-                linked_cnt,
-                rejected_cnt,
-            )
+                logger.info(
+                    "Persisted job %s to PostgreSQL: %d inserted, %d updated, %d linked, %d rejected",
+                    job_id,
+                    inserted_cnt,
+                    updated_cnt,
+                    linked_cnt,
+                    rejected_cnt,
+                )
 
-            return PersistenceResult(
-                job_id=job_id,
-                total_extracted=total_extracted,
-                records_inserted=inserted_cnt,
-                records_updated=updated_cnt,
-                records_linked=linked_cnt,
-                records_rejected=rejected_cnt,
-                persistence_status="SUCCESS",
-            )
+                return PersistenceResult(
+                    job_id=job_id,
+                    total_extracted=total_extracted,
+                    records_inserted=inserted_cnt,
+                    records_updated=updated_cnt,
+                    records_linked=linked_cnt,
+                    records_rejected=rejected_cnt,
+                    persistence_status="SUCCESS",
+                )
 
-        except Exception as exc:
-            err_msg = f"PostgreSQL persistence failure for job {job_id}: {exc}"
-            logger.error(err_msg, exc_info=True)
+            except (psycopg.OperationalError, psycopg.errors.OperationalError) as op_exc:
+                logger.warning(
+                    "PostgreSQL OperationalError on attempt %d/%d for job %s: %s. Resetting connection pool...",
+                    attempt,
+                    max_attempts,
+                    job_id,
+                    op_exc,
+                )
+                self.db_manager.close()
+                if attempt == max_attempts:
+                    err_msg = f"PostgreSQL persistence failure for job {job_id}: {op_exc}"
+                    logger.error(err_msg, exc_info=True)
 
-            if self.settings.failure_policy == FailurePolicy.STRICT:
-                raise RuntimeError(err_msg) from exc
+                    if self.settings.failure_policy == FailurePolicy.STRICT:
+                        raise RuntimeError(err_msg) from op_exc
 
-            return PersistenceResult(
-                job_id=job_id,
-                total_extracted=total_extracted,
-                persistence_status="FAILED",
-                error_details=str(exc),
-            )
+                    return PersistenceResult(
+                        job_id=job_id,
+                        total_extracted=total_extracted,
+                        persistence_status="FAILED",
+                        error_details=str(op_exc),
+                    )
+            except Exception as exc:
+                err_msg = f"PostgreSQL persistence failure for job {job_id}: {exc}"
+                logger.error(err_msg, exc_info=True)
+
+                if self.settings.failure_policy == FailurePolicy.STRICT:
+                    raise RuntimeError(err_msg) from exc
+
+                return PersistenceResult(
+                    job_id=job_id,
+                    total_extracted=total_extracted,
+                    persistence_status="FAILED",
+                    error_details=str(exc),
+                )
 
     # -------------------------------------------------------------------------
     # Internal Transaction Steps
@@ -431,6 +476,7 @@ class ExhibitorPostgresRepository:
                 for r in name_matches
             }
 
+            promoted_hashes: set[str] = set()
             for d in prepared_data:
                 ih = d["identity_hash"]
                 if ih in existing_lookup:
@@ -439,7 +485,6 @@ class ExhibitorPostgresRepository:
                 if can_k and can_k in name_to_row:
                     matched_row = name_to_row[can_k]
                     existing_uuid = str(matched_row["id"])
-                    existing_hash = matched_row["identity_hash"]
                     existing_norm_web = matched_row.get("normalized_website")
 
                     # Country conflict guard: never merge companies with explicitly distinct countries
@@ -448,8 +493,16 @@ class ExhibitorPostgresRepository:
                     if existing_country and incoming_country and existing_country != incoming_country:
                         continue
 
-                    # Incoming has website, existing had none: promote existing identity_hash to new hash
+                    # Incoming has website, existing had none: safely promote identity_hash iff unowned
                     if d.get("normalized_website") and not existing_norm_web:
+                        if ih in existing_lookup or ih in promoted_hashes:
+                            logger.warning(
+                                "Skipping identity_hash promotion for '%s' (%s): target hash already owned.",
+                                d.get("company_name"),
+                                ih[:12],
+                            )
+                            continue
+
                         cur.execute(
                             """
                             UPDATE exhibitor_scraper.exhibitors
@@ -458,7 +511,11 @@ class ExhibitorPostgresRepository:
                                 normalized_website = %s,
                                 last_seen_job_id = %s,
                                 updated_at = NOW()
-                            WHERE id = %s;
+                            WHERE id = %s
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM exhibitor_scraper.exhibitors WHERE identity_hash = %s
+                              )
+                            RETURNING id;
                             """,
                             (
                                 ih,
@@ -466,9 +523,19 @@ class ExhibitorPostgresRepository:
                                 d.get("normalized_website"),
                                 job_id,
                                 existing_uuid,
+                                ih,
                             ),
                         )
-                        existing_lookup[ih] = existing_uuid
+                        updated_promo = cur.fetchone()
+                        if updated_promo:
+                            promoted_hashes.add(ih)
+                            existing_lookup[ih] = existing_uuid
+                        else:
+                            logger.warning(
+                                "Concurrent identity_hash promotion collision detected for '%s' (%s); keeping existing record.",
+                                d.get("company_name"),
+                                ih[:12],
+                            )
                     # Incoming lacks website, existing already had one: link to existing master record
                     elif existing_norm_web and not d.get("normalized_website"):
                         existing_lookup[ih] = existing_uuid
@@ -588,19 +655,23 @@ class ExhibitorPostgresRepository:
             params_list.append(params)
 
         if params_list:
-            cur.executemany(upsert_query, params_list, returning=True)
-            for d in prepared_data:
-                row = cur.fetchone()
-                if row:
-                    i_hash = d["identity_hash"]
-                    ex_id = str(row["id"])
-                    master_mappings[i_hash] = ex_id
-                    if i_hash in existing_lookup:
-                        updated_count += 1
-                    else:
-                        inserted_count += 1
-                if hasattr(cur, "nextset") and not cur.nextset():
-                    break
+            batch_size = 200
+            for i in range(0, len(params_list), batch_size):
+                chunk_params = params_list[i : i + batch_size]
+                chunk_prepared = prepared_data[i : i + batch_size]
+                cur.executemany(upsert_query, chunk_params, returning=True)
+                for d in chunk_prepared:
+                    row = cur.fetchone()
+                    if row:
+                        i_hash = d["identity_hash"]
+                        ex_id = str(row["id"])
+                        master_mappings[i_hash] = ex_id
+                        if i_hash in existing_lookup:
+                            updated_count += 1
+                        else:
+                            inserted_count += 1
+                    if hasattr(cur, "nextset") and not cur.nextset():
+                        break
 
         return inserted_count, updated_count, master_mappings
 
@@ -655,7 +726,9 @@ class ExhibitorPostgresRepository:
             ))
 
         if link_params:
-            cur.executemany(link_query, link_params)
+            batch_size = 200
+            for i in range(0, len(link_params), batch_size):
+                cur.executemany(link_query, link_params[i : i + batch_size])
 
         return len(link_params)
 
@@ -666,8 +739,14 @@ class ExhibitorPostgresRepository:
         rejected_records: Sequence[Dict[str, Any]],
     ) -> int:
         """
-        Persists invalid or unvalidated records into rejected_exhibitors for auditing.
+        Persists invalid or unvalidated records into rejected_exhibitors idempotently.
+        Replaces prior rejected entries for the same job_id within the atomic transaction
+        so job retries never create duplicate rejected rows.
         """
+        cur.execute(
+            "DELETE FROM exhibitor_scraper.rejected_exhibitors WHERE job_id = %s;",
+            (job_id,),
+        )
         if not rejected_records:
             return 0
 
@@ -680,16 +759,29 @@ class ExhibitorPostgresRepository:
         """
 
         count = 0
+        seen_signatures: set[str] = set()
         for item in rejected_records:
             raw = item.get("raw_record") or item
             cname = item.get("company_name") or (raw.get("company_name") if isinstance(raw, dict) else None)
             reasons = item.get("rejection_reasons") or item.get("issues") or ["Failed structural validation"]
 
+            raw_payload = raw if isinstance(raw, (dict, list)) else {"data": str(raw)}
+            sig = hashlib.sha256(
+                json.dumps(
+                    {"c": cname, "r": reasons, "raw": raw_payload},
+                    sort_keys=True,
+                    default=str,
+                ).encode("utf-8")
+            ).hexdigest()
+            if sig in seen_signatures:
+                continue
+            seen_signatures.add(sig)
+
             cur.execute(
                 query,
                 (
                     job_id,
-                    Jsonb(raw if isinstance(raw, (dict, list)) else {"data": str(raw)}),
+                    Jsonb(raw_payload),
                     cname,
                     Jsonb(reasons),
                 ),
@@ -697,3 +789,142 @@ class ExhibitorPostgresRepository:
             count += 1
 
         return count
+
+    def get_job_details(self, job_id: str) -> Optional[Dict[str, Any]]:
+        """
+        Hydrate a persisted scrape job and its associated exhibitors & rejected records
+        from PostgreSQL using the real schema columns.
+        """
+        if not self.settings.enabled:
+            return None
+
+        db_job_id = to_db_job_uuid(job_id)
+        with self.db_manager.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, source_url, final_url, strategy, success,
+                           total_extracted, records_saved, records_rejected,
+                           pages_scraped, requests_made, duplicates_removed,
+                           duration_seconds, quality_status, quality_score,
+                           errors, observability, created_at, finished_at
+                    FROM exhibitor_scraper.scrape_jobs
+                    WHERE id = %s;
+                    """,
+                    (db_job_id,),
+                )
+                job_row = cur.fetchone()
+                if not job_row:
+                    return None
+
+                cur.execute(
+                    """
+                    SELECT e.id AS exhibitor_id,
+                           e.company_name,
+                           e.description,
+                           e.website,
+                           e.email,
+                           e.emails,
+                           e.phone,
+                           e.phones,
+                           e.address,
+                           e.country,
+                           e.city,
+                           e.state,
+                           COALESCE(NULLIF(sje.booth_at_job, ''), e.booth) AS booth,
+                           COALESCE(NULLIF(sje.hall_at_job, ''), e.hall) AS hall,
+                           e.category,
+                           e.products,
+                           COALESCE(NULLIF(sje.detail_url_at_job, ''), e.detail_url) AS detail_url,
+                           e.source_url,
+                           e.confidence
+                    FROM exhibitor_scraper.scrape_job_exhibitors sje
+                    JOIN exhibitor_scraper.exhibitors e ON e.id = sje.exhibitor_id
+                    WHERE sje.job_id = %s
+                    ORDER BY sje.id ASC;
+                    """,
+                    (db_job_id,),
+                )
+                ex_rows = cur.fetchall()
+                records = [
+                    {
+                        "exhibitor_id": str(r["exhibitor_id"]) if r.get("exhibitor_id") else None,
+                        "company_name": r.get("company_name") or "",
+                        "description": r.get("description"),
+                        "website": r.get("website"),
+                        "email": r.get("email"),
+                        "emails": list(r.get("emails") or []),
+                        "phone": r.get("phone"),
+                        "phones": list(r.get("phones") or []),
+                        "address": r.get("address"),
+                        "country": r.get("country"),
+                        "city": r.get("city"),
+                        "state": r.get("state"),
+                        "booth": r.get("booth"),
+                        "hall": r.get("hall"),
+                        "category": list(r.get("category") or []),
+                        "products": list(r.get("products") or []),
+                        "detail_url": r.get("detail_url"),
+                        "source_url": r.get("source_url") or (job_row.get("source_url") or ""),
+                        "confidence": float(r["confidence"]) if r.get("confidence") is not None else 1.0,
+                    }
+                    for r in ex_rows
+                ]
+
+                cur.execute(
+                    """
+                    SELECT company_name, raw_record, rejection_reasons
+                    FROM exhibitor_scraper.rejected_exhibitors
+                    WHERE job_id = %s
+                    ORDER BY id ASC;
+                    """,
+                    (db_job_id,),
+                )
+                rej_rows = cur.fetchall()
+                rejected_records = [
+                    {
+                        "company_name": r.get("company_name"),
+                        "raw_record": r.get("raw_record") or {},
+                        "rejection_reasons": list(r.get("rejection_reasons") or []),
+                    }
+                    for r in rej_rows
+                ]
+
+        obs = dict(job_row.get("observability") or {})
+        ext_job_id = obs.get("external_job_id") or job_id
+        src_url = job_row.get("source_url") or ""
+        parsed = urlparse(src_url) if src_url else None
+        domain_slug = re.sub(r"[^a-zA-Z0-9_-]", "_", parsed.netloc if parsed and parsed.netloc else "job")
+        created_at = job_row.get("created_at")
+        created_iso = created_at.isoformat() if hasattr(created_at, "isoformat") else (str(created_at) if created_at else datetime.now(timezone.utc).isoformat())
+
+        diag_summary = obs.get("stage_diagnostics", {}) if isinstance(obs, dict) else {}
+        failure_user_msg = diag_summary.get("primary_user_message") if diag_summary.get("has_failures") else None
+
+        return {
+            "job_id": ext_job_id,
+            "db_job_id": db_job_id,
+            "url": src_url,
+            "domain_slug": domain_slug,
+            "created_at": created_iso,
+            "success": bool(job_row.get("success", False)),
+            "strategy": job_row.get("strategy") or "postgres_hydrated",
+            "records_count": len(records),
+            "records": records,
+            "rejected_records": rejected_records,
+            "pages_scraped": int(job_row.get("pages_scraped") or 0),
+            "requests_made": int(job_row.get("requests_made") or 0),
+            "duration_seconds": float(job_row.get("duration_seconds") or 0.0),
+            "quality_status": job_row.get("quality_status") or "UNKNOWN",
+            "quality_score": float(job_row.get("quality_score") or 0.0),
+            "failure_reason": failure_user_msg,
+            "failure_category": diag_summary.get("primary_failure_category"),
+            "errors": list(job_row.get("errors") or []),
+            "observability": obs,
+            "db_status": "SUCCESS",
+            "db_inserted_count": 0,
+            "db_saved_count": int(job_row.get("records_saved") or len(records)),
+            "db_updated_count": 0,
+            "db_rejected_count": int(job_row.get("records_rejected") or len(rejected_records)),
+            "db_error": None,
+        }

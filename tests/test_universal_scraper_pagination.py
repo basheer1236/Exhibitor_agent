@@ -4,24 +4,24 @@ from app.models.scrape_budget import ScrapeBudget
 
 HTML_PAGE_1 = """
 <html><body>
-<a href="/exhibitor/a">Company A</a>
-<a href="/exhibitor/b">Company B</a>
+<div class="exhibitor-card"><a href="/exhibitor/a">Company A</a><span>Booth A-1</span></div>
+<div class="exhibitor-card"><a href="/exhibitor/b">Company B</a><span>Booth B-1</span></div>
 <a href="/list?page=2">Next Page</a>
 </body></html>
 """
 
 HTML_PAGE_2 = """
 <html><body>
-<a href="/exhibitor/c">Company C</a>
-<a href="/exhibitor/d">Company D</a>
+<div class="exhibitor-card"><a href="/exhibitor/c">Company C</a><span>Booth C-1</span></div>
+<div class="exhibitor-card"><a href="/exhibitor/d">Company D</a><span>Booth D-1</span></div>
 <a href="/list?page=3">Next Page</a>
 </body></html>
 """
 
 HTML_PAGE_3 = """
 <html><body>
-<a href="/exhibitor/e">Company E</a>
-<a href="/exhibitor/a">Company A</a> <!-- Duplicate -->
+<div class="exhibitor-card"><a href="/exhibitor/e">Company E</a><span>Booth E-1</span></div>
+<div class="exhibitor-card"><a href="/exhibitor/a">Company A</a><span>Booth A-1</span></div> <!-- Duplicate -->
 <a href="/list?page=4">Next Page</a>
 </body></html>
 """
@@ -140,7 +140,7 @@ def test_root_page_only(monkeypatch):
             "url": url,
             "status_code": 200,
             "headers": {"Content-Type": "text/html"},
-            "content": "<html><body><a href='/exhibitor/a'>Company A</a></body></html>",
+            "content": "<html><body><table><thead><tr><th>Company</th><th>Booth</th></tr></thead><tbody><tr><td><a href='/exhibitor/a'>Company A</a></td><td>A-1</td></tr></tbody></table></body></html>",
         }
 
     monkeypatch.setattr("app.discovery.site.fetch_url", mock_fetch_url)

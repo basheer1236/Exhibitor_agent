@@ -92,11 +92,26 @@ class StrategyArbiter:
         remaining_requests: int = 10,
         remaining_asset_bytes: int = 10 * 1024 * 1024,
         is_budget_exhausted: bool = False,
+        feedback_analysis: Optional[Any] = None,
     ) -> Tuple[ArbitrationDecision, str]:
         """
         Evaluates current state and returns (decision, reason).
         """
         record_count = len(records)
+
+        # 0. Extraction quality feedback evaluation
+        if feedback_analysis is not None:
+            from app.extraction.feedback import FeedbackEscalation
+            if getattr(feedback_analysis, "escalation", None) == FeedbackEscalation.ESCALATE_TO_BROWSER_ENUMERATION:
+                return (
+                    ArbitrationDecision.BROWSER_ENUMERATION_REQUIRED,
+                    f"Feedback Engine Escalation: {feedback_analysis.reason}"
+                )
+            elif getattr(feedback_analysis, "escalation", None) == FeedbackEscalation.ESCALATE_TO_MODAL_ENRICHMENT:
+                return (
+                    ArbitrationDecision.BROWSER_MODAL_ENRICHMENT_REQUIRED,
+                    f"Feedback Engine Escalation: {feedback_analysis.reason}"
+                )
 
         # 1. Budget exhaustion check
         if is_budget_exhausted or remaining_requests < self.config.min_requests_for_browser:

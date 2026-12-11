@@ -455,4 +455,57 @@ def test_schema_org_breadcrumb_exclusion():
     assert "Home" not in names
 
 
+def test_extract_from_dual_column_tables():
+    html = """
+    <html>
+    <body>
+        <table class="exhibitor-list">
+            <thead>
+                <tr>
+                    <th>Company Name</th>
+                    <th>Booth No.</th>
+                    <th>Company Name</th>
+                    <th>Booth No.</th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <td>A.T. Solvochem</td>
+                    <td>L10</td>
+                    <td>Aarti Surfactants Ltd</td>
+                    <td>L12</td>
+                </tr>
+                <tr>
+                    <td>Activeman Specialities Pvt Ltd</td>
+                    <td>B03</td>
+                    <td>Add Value Agencies</td>
+                    <td>B05</td>
+                </tr>
+                <tr>
+                    <td>Winways Chemtech Pvt. Ltd.</td>
+                    <td>D08</td>
+                    <td></td>
+                    <td></td>
+                </tr>
+            </tbody>
+        </table>
+    </body>
+    </html>
+    """
+    records = extract_html_records(html, "https://example.com/exhibitor-list")
+    assert len(records) == 5
+    by_name = {r.company_name: r for r in records}
+    assert "A.T. Solvochem" in by_name
+    assert by_name["A.T. Solvochem"].booth == "L10"
+    assert "Aarti Surfactants Ltd" in by_name
+    assert by_name["Aarti Surfactants Ltd"].booth == "L12"
+    assert "Activeman Specialities Pvt Ltd" in by_name
+    assert by_name["Activeman Specialities Pvt Ltd"].booth == "B03"
+    assert "Add Value Agencies" in by_name
+    assert by_name["Add Value Agencies"].booth == "B05"
+    assert "Winways Chemtech Pvt. Ltd." in by_name
+    assert by_name["Winways Chemtech Pvt. Ltd."].booth == "D08"
+
+
+
 

@@ -90,7 +90,13 @@ def test_browser_not_invoked_when_static_html_succeeds(monkeypatch):
     html = """
     <html>
         <body>
-            <a href="/exhibitor/static1">Static One</a>
+            <table>
+                <thead><tr><th>Company</th><th>Booth</th></tr></thead>
+                <tbody><tr>
+                    <td><a href="/exhibitor/static1">Static One</a></td>
+                    <td>A-10</td>
+                </tr></tbody>
+            </table>
         </body>
     </html>
     """

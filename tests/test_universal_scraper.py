@@ -7,13 +7,19 @@ def test_universal_scraper(monkeypatch):
     <html>
         <body>
 
-            <a href="/exhibitor/acme">
-                ACME Industries
-            </a>
+            <div class="exhibitor-card">
+                <a href="/exhibitor/acme">
+                    ACME Industries
+                </a>
+                <span>Booth A-1</span>
+            </div>
 
-            <a href="/exhibitor/beta">
-                Beta Technologies
-            </a>
+            <div class="exhibitor-card">
+                <a href="/exhibitor/beta">
+                    Beta Technologies
+                </a>
+                <span>Booth B-2</span>
+            </div>
 
         </body>
     </html>

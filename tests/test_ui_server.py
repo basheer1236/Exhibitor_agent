@@ -93,7 +93,8 @@ def test_scrape_api_validation_rejects_invalid_url():
     with pytest.raises(HTTPException) as exc_info:
         api_scrape(ScrapeRequest(url="ftp://bad-scheme.com"))
     assert exc_info.value.status_code == 400
-    assert "URL must start with http://" in exc_info.value.detail
+    assert "invalid" in exc_info.value.detail.lower()
+    assert "valid exhibitor directory url" in exc_info.value.detail.lower()
 
 
 def test_download_endpoints_with_mock_job():
@@ -149,3 +150,106 @@ def test_download_endpoints_404_for_unknown_job():
     with pytest.raises(HTTPException) as exc_info:
         download_excel(job_id="unknown-id")
     assert exc_info.value.status_code == 404
+
+
+def test_dashboard_contains_diagnostics_and_partial_success_widgets():
+    resp = serve_dashboard()
+    html_text = resp.body.decode("utf-8")
+    assert 'id="partialSuccessBanner"' in html_text
+    assert 'id="extractionDiagnosticsPanel"' in html_text
+    assert 'Extraction Diagnostics' in html_text
+    assert 'id="diagStagesBody"' in html_text
+    assert 'id="rejectedCandidatesBody"' in html_text
+    assert 'escapeHtml(reasons)' in html_text
+
+
+def test_scrape_api_outcome_states_and_diagnostics(monkeypatch):
+    from unittest.mock import MagicMock
+    from app.models.exhibitor import ExhibitorRecord
+
+    # 1. Complete success
+    res_ok = MagicMock(
+        job_id="job-ok",
+        success=True,
+        strategy="STATIC",
+        records=[ExhibitorRecord(company_name="Acme Corp", booth="A1", source_url="https://example.com")],
+        rejected_records=[],
+        pages_scraped=1,
+        requests_made=1,
+        duration_seconds=1.2,
+        errors=[],
+        observability={"stage_diagnostics": {"has_failures": False, "events": [{"stage_name": "PHASE_1_STATIC", "status": "SUCCESS", "extracted_count": 1}]}},
+    )
+    monkeypatch.setattr("app.ui.server.scrape", lambda url, budget: res_ok)
+    out_ok = api_scrape(ScrapeRequest(url="https://example.com"))
+    assert out_ok["success"] is True
+    assert out_ok["failure_reason"] is None
+    assert out_ok["failure_category"] is None
+
+    # 2. All candidates rejected / Complete failure
+    res_fail = MagicMock(
+        job_id="job-fail",
+        success=False,
+        strategy="STATIC",
+        records=[],
+        rejected_records=[{"company_name": "<script>bad</script>", "rejection_reasons": ["Sponsor logo"]}],
+        pages_scraped=1,
+        requests_made=1,
+        duration_seconds=0.8,
+        errors=[],
+        observability={"stage_diagnostics": {"has_failures": True, "primary_failure_category": "ALL_CANDIDATES_REJECTED", "primary_user_message": "All extracted elements were unverified image logos."}},
+    )
+    monkeypatch.setattr("app.ui.server.scrape", lambda url, budget: res_fail)
+    out_fail = api_scrape(ScrapeRequest(url="https://example.com"))
+    assert out_fail["success"] is False
+    assert out_fail["failure_category"] == "ALL_CANDIDATES_REJECTED"
+    assert "unverified image logos" in out_fail["failure_reason"]
+    assert len(out_fail["rejected_records"]) == 1
+
+    # 3. Partial success with rejected candidates and stage failure
+    res_part = MagicMock(
+        job_id="job-part",
+        success=True,
+        strategy="HYBRID",
+        records=[ExhibitorRecord(company_name="Beta Ltd", booth="B2", source_url="https://example.com")],
+        rejected_records=[{"company_name": "Nav Link", "rejection_reasons": ["Navigation"]}],
+        pages_scraped=2,
+        requests_made=3,
+        duration_seconds=2.5,
+        errors=[],
+        observability={"stage_diagnostics": {"has_failures": True, "primary_failure_category": "PAGINATION_INCOMPLETE", "primary_user_message": "Page 2 timed out", "events": [{"stage_name": "PHASE_2_API", "status": "FAILED"}]}},
+    )
+    monkeypatch.setattr("app.ui.server.scrape", lambda url, budget: res_part)
+    out_part = api_scrape(ScrapeRequest(url="https://example.com"))
+    assert out_part["success"] is True
+    assert out_part["records_count"] == 1
+    assert len(out_part["rejected_records"]) == 1
+    assert out_part["observability"]["stage_diagnostics"]["has_failures"] is True
+
+    # 4. Missing optional diagnostic fields
+    res_min = MagicMock(
+        job_id="job-min",
+        success=True,
+        strategy="STATIC",
+        records=[],
+        rejected_records=[],
+        pages_scraped=1,
+        requests_made=1,
+        duration_seconds=0.5,
+        errors=[],
+        observability={},
+    )
+    monkeypatch.setattr("app.ui.server.scrape", lambda url, budget: res_min)
+    out_min = api_scrape(ScrapeRequest(url="https://example.com"))
+    assert out_min["observability"] == {}
+
+    # 5. Unexpected error
+    def _boom(url, budget):
+        raise RuntimeError("boom")
+    monkeypatch.setattr("app.ui.server.scrape", _boom)
+    with pytest.raises(HTTPException) as exc_info:
+        api_scrape(ScrapeRequest(url="https://example.com"))
+    assert exc_info.value.status_code == 500
+
+    for jid in ("job-ok", "job-fail", "job-part", "job-min"):
+        JOB_STORE.pop(jid, None)

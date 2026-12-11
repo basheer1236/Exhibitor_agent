@@ -248,15 +248,21 @@ class BrowserClient:
                     for u, *rest in intercepted_apis
                 )
                 if not has_api:
-                    for selector in ["article", "[class*='card']", "[class*='exhibitor']", "table tr:nth-child(2)"]:
-                        try:
-                            page.wait_for_selector(selector, timeout=4000)
-                            break
-                        except Exception:
-                            pass
+                    try:
+                        page.wait_for_selector(
+                            "article, [class*='card'], [class*='exhibitor'], table tr:nth-child(2)",
+                            timeout=min(4000, timeout_ms),
+                        )
+                    except Exception:
+                        pass
 
-                # Short settle wait
-                page.wait_for_timeout(min(1000, timeout_ms))
+                # Short DOM stability settle only if body text is still sparse
+                try:
+                    body_len = page.evaluate("() => (document.body && document.body.innerText ? document.body.innerText.trim().length : 0)")
+                    if body_len < 50:
+                        page.wait_for_timeout(min(300, timeout_ms))
+                except Exception:
+                    pass
             except PlaywrightTimeoutError as exc:
                 if security_violation:
                     raise security_violation

@@ -10,9 +10,18 @@ import logging
 import os
 from pathlib import Path
 import re
+import threading
 from typing import Any, Optional
 from urllib.parse import urlparse, urljoin
 import uuid
+
+from dotenv import load_dotenv
+# Ensure environment variables from .env are loaded at startup
+_env_path = Path(__file__).resolve().parent.parent.parent / ".env"
+if _env_path.exists():
+    load_dotenv(dotenv_path=_env_path, override=True)
+else:
+    load_dotenv(override=True)
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -34,10 +43,28 @@ from app.ui.excel_exporter import records_to_csv, records_to_xlsx
 
 logger = logging.getLogger(__name__)
 
+from contextlib import asynccontextmanager
+
+
+@asynccontextmanager
+async def _app_lifespan(app_instance: FastAPI):
+    progress_tracker.reset_shutdown()
+    try:
+        yield
+    finally:
+        progress_tracker.request_shutdown()
+        try:
+            from app.db.connection import get_db_manager
+            get_db_manager().close()
+        except Exception:
+            pass
+
+
 app = FastAPI(
     title="Simplescraper Studio | Universal Exhibitor Agent",
     description="Full functional SimpleScraper reimplementation with DOM Auto-Detection, Scrapling multi-engine, and Excel export.",
     version="3.0.0",
+    lifespan=_app_lifespan,
 )
 
 app.add_middleware(
@@ -48,8 +75,29 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# In-memory storage for recent scrape jobs
+# In-memory storage for recent scrape jobs (thread-safe, single-process bounded FIFO)
+MAX_JOB_STORE_SIZE = 100
+_JOB_STORE_LOCK = threading.Lock()
 JOB_STORE: dict[str, dict[str, Any]] = {}
+
+
+def _store_job_entry(job_id: str, job_entry: dict[str, Any]) -> None:
+    """Store a job entry in memory with thread-safe bounded retention (disk JSON remains intact)."""
+    with _JOB_STORE_LOCK:
+        if job_id in JOB_STORE:
+            JOB_STORE.pop(job_id, None)
+        JOB_STORE[job_id] = job_entry
+        while len(JOB_STORE) > MAX_JOB_STORE_SIZE:
+            evict_key = next(
+                (
+                    k for k in JOB_STORE
+                    if k != job_id and not progress_tracker.get_status(k).get("active")
+                ),
+                None,
+            )
+            if evict_key is None:
+                break
+            JOB_STORE.pop(evict_key, None)
 _DEFAULT_EXPORT = Path(os.environ.get("EXPORT_DIR", Path.home() / ".gemini" / "antigravity" / "scratch" / "exports"))
 try:
     _DEFAULT_EXPORT.mkdir(parents=True, exist_ok=True)
@@ -59,76 +107,50 @@ except Exception:
 
 
 def get_job(job_id: str) -> Optional[dict[str, Any]]:
-    """Retrieves job data from memory, disk cache, or database."""
-    if job_id in JOB_STORE:
-        return JOB_STORE[job_id]
+    """Retrieves job data from memory, disk cache, or database (lock-free I/O)."""
+    with _JOB_STORE_LOCK:
+        if job_id in JOB_STORE:
+            return JOB_STORE[job_id]
 
     json_path = EXPORT_DIR / f"{job_id}.json"
     if json_path.is_file():
         try:
             with open(json_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-                JOB_STORE[job_id] = data
+                _store_job_entry(job_id, data)
                 return data
         except Exception as e:
             logger.warning(f"Failed to read cached job from {json_path}: {e}")
 
     try:
         from app.db.config import get_db_settings
-        from app.db.connection import get_connection_pool
+        from app.db.isolation import DatabaseIsolationGuard
+        from app.db.repository import ExhibitorPostgresRepository
+
         settings = get_db_settings()
-        if settings.enabled:
-            pool = get_connection_pool()
-            with pool.connection() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT job_id, target_url, status, total_extracted FROM exhibitor_scraper.scrape_jobs WHERE job_id = %s",
-                        (job_id,)
-                    )
-                    row = cur.fetchone()
-                    if row:
-                        cur.execute(
-                            """
-                            SELECT e.company_name, e.normalized_company_name, e.description, e.website, 
-                                   e.email, e.phone, e.address, e.country, e.city, e.state, e.postal_code,
-                                   sje.booth, sje.hall, sje.category, sje.products, sje.detail_url, 
-                                   sje.source_url, sje.confidence
-                            FROM exhibitor_scraper.scrape_job_exhibitors sje
-                            JOIN exhibitor_scraper.exhibitors e ON e.exhibitor_id = sje.exhibitor_id
-                            WHERE sje.job_id = %s
-                            """,
-                            (job_id,)
-                        )
-                        cols = [desc[0] for desc in cur.description]
-                        records = [dict(zip(cols, r)) for r in cur.fetchall()]
-                        parsed = urlparse(row[1]) if row[1] else None
-                        domain_slug = re.sub(r"[^a-zA-Z0-9_-]", "_", parsed.netloc if parsed else "job")
-                        job_data = {
-                            "job_id": job_id,
-                            "url": row[1],
-                            "domain_slug": domain_slug,
-                            "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                            "success": True,
-                            "strategy": "postgres_hydrated",
-                            "records_count": len(records),
-                            "records": records,
-                            "pages_scraped": 1,
-                            "duration_seconds": 0.0,
-                            "errors": [],
-                        }
-                        JOB_STORE[job_id] = job_data
-                        return job_data
-    except Exception as e:
-        logger.debug(f"Database hydration check skipped: {e}")
+        if DatabaseIsolationGuard.is_persistence_enabled(settings):
+            repo = ExhibitorPostgresRepository(settings=settings)
+            job_data = repo.get_job_details(job_id)
+            if job_data:
+                _store_job_entry(job_id, job_data)
+                return job_data
+    except Exception as exc:
+        logger.warning("Database hydration failed for job %s: %s", job_id, exc)
 
     return None
 
 
 def get_latest_job() -> Optional[dict[str, Any]]:
     """Returns the most recent completed job from memory or disk cache."""
-    if JOB_STORE:
-        latest_id = max(JOB_STORE.keys(), key=lambda k: JOB_STORE[k].get("created_at", ""))
-        return JOB_STORE[latest_id]
+    with _JOB_STORE_LOCK:
+        if JOB_STORE:
+            latest_id = max(JOB_STORE.keys(), key=lambda k: JOB_STORE[k].get("created_at", ""))
+            job = JOB_STORE[latest_id]
+            if "records_count" not in job and "records" in job:
+                job["records_count"] = len(job.get("records") or [])
+            if "success" not in job:
+                job["success"] = (job.get("records_count", 0) > 0 or len(job.get("records") or []) > 0)
+            return job
 
     json_files = list(EXPORT_DIR.glob("*.json"))
     if json_files:
@@ -137,7 +159,11 @@ def get_latest_job() -> Optional[dict[str, Any]]:
             with open(latest_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 job_id = data.get("job_id", latest_file.stem)
-                JOB_STORE[job_id] = data
+                if "records_count" not in data and "records" in data:
+                    data["records_count"] = len(data.get("records") or [])
+                if "success" not in data:
+                    data["success"] = (data.get("records_count", 0) > 0 or len(data.get("records") or []) > 0)
+                _store_job_entry(job_id, data)
                 return data
         except Exception as e:
             logger.warning(f"Failed to read cached job from {latest_file}: {e}")
@@ -152,6 +178,7 @@ class ScrapeRequest(BaseModel):
     max_requests: int = 1000
     enrich_details: bool = True
     max_detail_requests: Optional[int] = 1000
+    job_id: Optional[str] = None
 
 
 class DetectRequest(BaseModel):
@@ -179,6 +206,45 @@ def serve_dashboard():
     return HTMLResponse(content=HTML_DASHBOARD)
 
 
+@app.get("/health")
+def health_check():
+    """Lightweight process liveness probe without database or scraper calls."""
+    return {
+        "status": "ok",
+        "service": "universal-exhibitor-agent",
+        "worker_mode": "single-worker",
+    }
+
+
+@app.get("/readyz")
+def readiness_check(response: Response):
+    """Readiness probe distinguishing process liveness from optional PostgreSQL readiness."""
+    from app.db.config import get_db_settings
+    from app.db.connection import get_db_manager
+    from app.db.isolation import DatabaseIsolationGuard
+
+    settings = get_db_settings()
+    if not DatabaseIsolationGuard.is_persistence_enabled(settings):
+        return {
+            "status": "ready",
+            "database": "disabled",
+            "worker_mode": "single-worker",
+        }
+    ok, _ = get_db_manager().ping()
+    if not ok:
+        response.status_code = 503
+        return {
+            "status": "not_ready",
+            "database": "unavailable",
+            "worker_mode": "single-worker",
+        }
+    return {
+        "status": "ready",
+        "database": "connected",
+        "worker_mode": "single-worker",
+    }
+
+
 @app.get("/api/jobs/latest")
 def api_latest_job():
     """Returns the most recent completed scraping job."""
@@ -188,10 +254,29 @@ def api_latest_job():
     return job
 
 
+@app.get("/api/jobs/{job_id}")
+def api_get_job(job_id: str):
+    """Returns a completed scraping job by job_id (used for non-blocking UI polling & sleep recovery)."""
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{4,64}", job_id or ""):
+        raise HTTPException(status_code=400, detail="Invalid job_id format.")
+    with _JOB_STORE_LOCK:
+        cached = JOB_STORE.get(job_id)
+    if cached:
+        return cached
+    json_path = EXPORT_DIR / f"{job_id}.json"
+    if json_path.exists():
+        try:
+            with open(json_path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    raise HTTPException(status_code=404, detail="Job not found or still running.")
+
+
 @app.get("/api/scrape/progress")
-def get_scrape_progress():
+def get_scrape_progress(job_id: Optional[str] = None):
     """Returns real-time progress state, active phase, counter stats, and recent logs."""
-    return progress_tracker.get_status()
+    return progress_tracker.get_status(job_id=job_id)
 
 
 @app.get("/api/pipeline/stream")
@@ -202,12 +287,18 @@ def pipeline_stream():
     return StreamingResponse(fake_stream(), media_type="text/event-stream")
 
 
-@app.post("/api/scrape")
-def api_scrape(payload: ScrapeRequest):
-    """Executes the universal exhibitor scraper for the given directory URL."""
-    target_url = payload.url.strip()
-    if not target_url.startswith(("http://", "https://")):
-        raise HTTPException(status_code=400, detail="URL must start with http:// or https://")
+def _prepare_scrape_request(payload: ScrapeRequest) -> tuple[str, ScrapeBudget, str]:
+    """Validate target URL, construct budget, and atomically reserve job_id."""
+    from app.guardrails.url import SecurityError, validate_url
+
+    raw_url = (payload.url or "").strip()
+    try:
+        target_url = validate_url(raw_url)
+    except SecurityError:
+        raise HTTPException(
+            status_code=400,
+            detail="The URL entered is invalid. Please provide a valid exhibitor directory URL.",
+        )
 
     budget = ScrapeBudget(
         max_records=payload.max_records,
@@ -218,24 +309,108 @@ def api_scrape(payload: ScrapeRequest):
         max_detail_requests=payload.max_detail_requests,
     )
 
-    progress_tracker.start(target_url)
+    if payload.job_id is not None:
+        candidate_job_id = payload.job_id.strip()
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{4,64}", candidate_job_id):
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid job_id format. Use 4-64 alphanumeric, underscore, or hyphen characters.",
+            )
+        with _JOB_STORE_LOCK:
+            in_store = candidate_job_id in JOB_STORE
+        if in_store or not progress_tracker.try_reserve(target_url, job_id=candidate_job_id):
+            raise HTTPException(
+                status_code=409,
+                detail="A scraping job with this job_id already exists or is currently active.",
+            )
+        job_id = candidate_job_id
+    else:
+        job_id = uuid.uuid4().hex
+        progress_tracker.try_reserve(target_url, job_id=job_id)
+
+    return target_url, budget, job_id
+
+
+def _execute_scrape_job(target_url: str, budget: ScrapeBudget, job_id: str) -> dict[str, Any]:
+    """Run scrape, update progress tracker, persist job entry & exports."""
     try:
-        result = scrape(target_url, budget=budget)
-        progress_tracker.complete(len(result.records))
+        import inspect
+        scrape_kwargs: dict[str, Any] = {"budget": budget}
+        try:
+            if "job_id" in inspect.signature(scrape).parameters:
+                scrape_kwargs["job_id"] = job_id
+        except Exception:
+            pass
+        result = scrape(target_url, **scrape_kwargs)
     except Exception as exc:
+        logger.error("Scraper execution failed for %s: %s", target_url, exc, exc_info=True)
         progress_tracker.update(
             phase="ERROR",
-            message=f"Extraction failed: {exc}",
+            message="Something went wrong while processing this directory. Please try again later.",
             percent=0,
-            log_entry=f"Error encountered: {exc}",
+            log_entry="Internal scraper error encountered.",
+            job_id=job_id,
         )
-        raise HTTPException(status_code=500, detail=f"Scraper error: {exc}")
+        raise
 
-    job_id = getattr(result, "job_id", None) or uuid.uuid4().hex
+    job_id = getattr(result, "job_id", None) or job_id
     records_data = [r.model_dump() for r in result.records]
 
     parsed = urlparse(target_url)
     domain_slug = re.sub(r"[^a-zA-Z0-9_-]", "_", parsed.netloc or "directory")
+
+    db_status = getattr(result, "db_status", "UNKNOWN")
+    db_inserted = getattr(result, "db_inserted_count", 0)
+    db_saved = getattr(result, "db_saved_count", 0)
+    db_updated = getattr(result, "db_updated_count", 0)
+    db_rejected = getattr(result, "db_rejected_count", 0)
+    db_error = getattr(result, "db_error", None)
+
+    obs_dict = getattr(result, "observability", None)
+    diag_summary = obs_dict.get("stage_diagnostics", {}) if isinstance(obs_dict, dict) else {}
+    failure_user_msg = diag_summary.get("primary_user_message") if diag_summary.get("has_failures") else None
+    if not result.success and not failure_user_msg:
+        failure_user_msg = getattr(result, "fallback_reason", None) or (result.errors[0] if result.errors else "The target page contains only unverified image logos or metadata without structured exhibitor directory records, booths, or company profiles.")
+
+    raw_quality_status = getattr(result, "quality_status", "UNKNOWN")
+    if not isinstance(raw_quality_status, str):
+        raw_quality_status = getattr(raw_quality_status, "value", "UNKNOWN")
+    if not isinstance(raw_quality_status, str):
+        raw_quality_status = "UNKNOWN"
+
+    raw_quality_score = getattr(result, "quality_score", 0.0)
+    quality_score_val = round(float(raw_quality_score), 2) if isinstance(raw_quality_score, (int, float)) else 0.0
+
+    if progress_tracker.is_cancelled(job_id):
+        progress_tracker.update(
+            phase="CANCELLED",
+            message="Scraping was cancelled.",
+            percent=100 if result.records else 0,
+            records_found=len(result.records),
+            log_entry="Scraping cancelled.",
+            job_id=job_id,
+        )
+    elif result.success:
+        progress_tracker.complete(len(result.records), job_id=job_id)
+    elif diag_summary.get("primary_failure_category") == "CLASSIFICATION_UNCERTAINTY" or raw_quality_status == "REVIEW_REQUIRED":
+        progress_tracker.update(
+            phase="REVIEW_REQUIRED",
+            message=failure_user_msg or "Potential exhibitor candidates require manual review.",
+            percent=100,
+            records_found=0,
+            log_entry=failure_user_msg,
+            job_id=job_id,
+        )
+    else:
+        term_phase = "BLOCKED" if diag_summary.get("primary_failure_category") == "ACCESS_RESTRICTED" else "FAILED"
+        progress_tracker.update(
+            phase=term_phase,
+            message=failure_user_msg or "No exhibitor records were extracted.",
+            percent=0,
+            records_found=0,
+            log_entry=failure_user_msg,
+            job_id=job_id,
+        )
 
     job_entry = {
         "job_id": job_id,
@@ -248,14 +423,23 @@ def api_scrape(payload: ScrapeRequest):
         "pages_scraped": result.pages_scraped,
         "requests_made": result.requests_made,
         "duration_seconds": round(result.duration_seconds, 2),
-        "quality_status": getattr(result, "quality_status", "UNKNOWN"),
-        "quality_score": round(getattr(result, "quality_score", 0.0), 2),
+        "quality_status": raw_quality_status,
+        "quality_score": quality_score_val,
+        "failure_reason": failure_user_msg,
+        "failure_category": diag_summary.get("primary_failure_category"),
         "errors": result.errors,
         "records": records_data,
         "rejected_records": getattr(result, "rejected_records", []),
+        "observability": obs_dict if isinstance(obs_dict, dict) else {},
+        "db_status": db_status,
+        "db_inserted_count": db_inserted,
+        "db_saved_count": db_saved,
+        "db_updated_count": db_updated,
+        "db_rejected_count": db_rejected,
+        "db_error": db_error,
     }
 
-    JOB_STORE[job_id] = job_entry
+    _store_job_entry(job_id, job_entry)
     try:
         json_path = EXPORT_DIR / f"{job_id}.json"
         with open(json_path, "w", encoding="utf-8") as f:
@@ -266,6 +450,45 @@ def api_scrape(payload: ScrapeRequest):
         logger.warning(f"Failed to cache export artifacts to disk: {e}")
 
     return job_entry
+
+
+@app.post("/api/scrape")
+def api_scrape(payload: ScrapeRequest):
+    """Executes the universal exhibitor scraper synchronously for the given directory URL."""
+    target_url, budget, job_id = _prepare_scrape_request(payload)
+    try:
+        return _execute_scrape_job(target_url, budget, job_id)
+    except Exception:
+        raise HTTPException(
+            status_code=500,
+            detail="Something went wrong while processing this directory. Please try again later.",
+        )
+
+
+@app.post("/api/scrape/start")
+def api_scrape_start(payload: ScrapeRequest):
+    """Starts the exhibitor scraper in a daemon background thread and returns job_id immediately."""
+    target_url, budget, job_id = _prepare_scrape_request(payload)
+
+    def _worker() -> None:
+        try:
+            _execute_scrape_job(target_url, budget, job_id)
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_worker, name=f"scrape-{job_id[:8]}", daemon=True)
+    t.start()
+    return {"job_id": job_id, "status": "STARTED"}
+
+
+@app.post("/api/scrape/cancel")
+def api_scrape_cancel(job_id: Optional[str] = None):
+    """Cooperatively cancels an active scrape job."""
+    if job_id:
+        progress_tracker.cancel_job(job_id)
+        return {"job_id": job_id, "status": "CANCEL_REQUESTED"}
+    progress_tracker.request_shutdown()
+    return {"status": "SHUTDOWN_REQUESTED"}
 
 
 @app.post("/api/detect")
@@ -477,9 +700,15 @@ def api_run_recipe(recipe_id: str, payload: RecipeRunRequest = RecipeRunRequest(
         "duration_seconds": exec_result.duration_seconds,
         "records": exec_result.records,
         "errors": exec_result.errors,
+        "db_status": "DISABLED",
+        "db_inserted_count": 0,
+        "db_saved_count": 0,
+        "db_updated_count": 0,
+        "db_rejected_count": 0,
+        "db_error": None,
     }
 
-    JOB_STORE[job_id] = job_entry
+    _store_job_entry(job_id, job_entry)
     try:
         json_path = EXPORT_DIR / f"{job_id}.json"
         with open(json_path, "w", encoding="utf-8") as f:
@@ -862,6 +1091,131 @@ HTML_DASHBOARD = """<!DOCTYPE html>
         </p>
       </div>
 
+      <!-- Scraped & Database Storage Status Box -->
+      <div id="scrapeSummaryBox" class="hidden pill-card rounded-2xl p-4 sm:p-5 bg-white border border-slate-200 shadow-sm transition-all">
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          
+          <!-- Scraping Outcome Summary -->
+          <div class="flex items-center space-x-3.5">
+            <div id="scrapeStatusIcon" class="w-10 h-10 rounded-xl bg-emerald-100 text-emerald-600 flex items-center justify-center flex-shrink-0">
+              <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"/>
+              </svg>
+            </div>
+            <div>
+              <div class="flex items-center gap-2">
+                <h3 id="scrapeStatusTitle" class="text-sm font-bold text-slate-900">Scrape Completed</h3>
+                <span id="scrapeStrategyBadge" class="text-[10px] font-mono uppercase px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-semibold">STATIC</span>
+              </div>
+              <p class="text-xs text-slate-500 mt-0.5">
+                <span id="summaryRecordsCount" class="font-bold text-slate-800 font-mono">0</span> records scraped in 
+                <span id="summaryDuration" class="font-bold text-slate-800 font-mono">0s</span> across 
+                <span id="summaryPagesCount" class="font-bold text-slate-800 font-mono">1</span> page(s)
+              </p>
+              <div id="scrapeCompletenessMeta" class="hidden flex flex-wrap items-center gap-2 mt-1.5 text-[11px] font-mono"></div>
+            </div>
+          </div>
+
+          <!-- Small Database Storage Status Box -->
+          <div id="dbStorageBox" class="px-4 py-2.5 rounded-xl border flex items-center space-x-3 bg-emerald-50 border-emerald-200 text-emerald-900 transition-all">
+            <div id="dbStorageIcon" class="w-8 h-8 rounded-lg bg-emerald-200/70 text-emerald-700 flex items-center justify-center flex-shrink-0">
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4m0 5c0 2.21-3.582 4-8 4s-8-1.79-8-4"/>
+              </svg>
+            </div>
+            <div class="text-xs">
+              <div class="flex items-center gap-1.5 font-bold">
+                <span>Database:</span>
+                <span id="dbStorageTitle" class="text-emerald-700">Stored in Database</span>
+              </div>
+              <p id="dbStorageSubtitle" class="text-[11px] text-emerald-600 font-mono mt-0.5">
+                PostgreSQL &bull; <span id="dbRecordsSaved">0</span> records saved
+              </p>
+            </div>
+          </div>
+
+        </div>
+      </div>
+
+      <!-- Partial Success Banner -->
+      <div id="partialSuccessBanner" class="hidden rounded-2xl p-4 bg-amber-50 border border-amber-200 text-amber-950 shadow-sm">
+        <div class="flex items-start gap-3">
+          <div class="w-8 h-8 rounded-lg bg-amber-200/80 text-amber-800 flex items-center justify-center flex-shrink-0 mt-0.5">
+            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>
+          </div>
+          <div class="flex-1 text-xs">
+            <div id="partialBannerTitle" class="font-bold text-sm text-amber-900">Partial Extraction Completed</div>
+            <p id="partialBannerSubtitle" class="text-amber-800/90 mt-0.5">Valid exhibitors were extracted, but some candidates or extraction stages encountered issues.</p>
+            <div id="partialSuccessCounts" class="flex flex-wrap gap-2 mt-2.5 font-mono text-[11px]"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Expandable Extraction Diagnostics Panel -->
+      <details id="extractionDiagnosticsPanel" class="hidden pill-card rounded-2xl bg-white border border-slate-200 shadow-sm overflow-hidden">
+        <summary class="px-5 py-3.5 cursor-pointer select-none flex items-center justify-between bg-slate-50/70 hover:bg-slate-100/70 transition-colors text-xs font-bold text-slate-800">
+          <span class="flex items-center gap-2">
+            <span>Extraction Diagnostics</span>
+            <span id="diagSummaryBadge" class="px-2 py-0.5 rounded-full bg-slate-200/80 text-slate-700 font-mono text-[10px]">0 stages</span>
+          </span>
+          <span class="text-slate-400 font-normal text-[11px]">Click to expand</span>
+        </summary>
+        <div class="p-4 sm:p-5 space-y-5 border-t border-slate-100 text-xs">
+          <div>
+            <h4 class="font-bold text-slate-800 mb-2">Pipeline Stage Diagnostics</h4>
+            <div class="overflow-x-auto">
+              <table class="w-full text-left border-collapse">
+                <thead>
+                  <tr class="border-b border-slate-200 text-[10px] font-mono uppercase text-slate-500">
+                    <th class="py-2 pr-3">Stage</th>
+                    <th class="py-2 pr-3">Status</th>
+                    <th class="py-2 pr-3">Category</th>
+                    <th class="py-2 pr-3">Reason</th>
+                    <th class="py-2 pr-3">Extracted</th>
+                    <th class="py-2 pr-3">Verified</th>
+                    <th class="py-2 pr-3">Duration</th>
+                    <th class="py-2">Retryable</th>
+                  </tr>
+                </thead>
+                <tbody id="diagStagesBody" class="divide-y divide-slate-100 text-[11px]"></tbody>
+              </table>
+            </div>
+          </div>
+          <div id="reviewCandidatesSection" class="hidden">
+            <h4 class="font-bold text-slate-800 mb-2">Candidates Held for Manual Review</h4>
+            <div class="overflow-x-auto">
+              <table class="w-full text-left border-collapse">
+                <thead>
+                  <tr class="border-b border-slate-200 text-[10px] font-mono uppercase text-slate-500">
+                    <th class="py-2 pr-3">Candidate Name</th>
+                    <th class="py-2 pr-3">Confidence</th>
+                    <th class="py-2 pr-3">Review Reasons</th>
+                    <th class="py-2">Status</th>
+                  </tr>
+                </thead>
+                <tbody id="reviewCandidatesBody" class="divide-y divide-slate-100 text-[11px]"></tbody>
+              </table>
+            </div>
+          </div>
+          <div id="rejectedCandidatesSection" class="hidden">
+            <h4 class="font-bold text-slate-800 mb-2">Rejected Candidates</h4>
+            <div class="overflow-x-auto">
+              <table class="w-full text-left border-collapse">
+                <thead>
+                  <tr class="border-b border-slate-200 text-[10px] font-mono uppercase text-slate-500">
+                    <th class="py-2 pr-3">Candidate Name</th>
+                    <th class="py-2 pr-3">Category</th>
+                    <th class="py-2 pr-3">Rejection Reason</th>
+                    <th class="py-2">Source Evidence</th>
+                  </tr>
+                </thead>
+                <tbody id="rejectedCandidatesBody" class="divide-y divide-slate-100 text-[11px]"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </details>
+
       <!-- Results Table Card -->
       <div id="resultsCard" class="pill-card rounded-2xl overflow-hidden bg-white border border-slate-200 shadow-sm">
         
@@ -874,9 +1228,16 @@ HTML_DASHBOARD = """<!DOCTYPE html>
             <span>Every page &bull; Scrapling multi-engine</span>
           </div>
 
-          <div class="flex items-center space-x-3">
+          <div class="flex items-center space-x-2.5">
             <span id="badgeRowCount" class="px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-mono text-xs font-semibold">
               3 records ready
+            </span>
+
+            <span id="badgeDbStatus" class="px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-mono text-xs font-semibold flex items-center gap-1.5">
+              <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4m0 5c0 2.21-3.582 4-8 4s-8-1.79-8-4"/>
+              </svg>
+              <span id="badgeDbStatusText">DB: Stored</span>
             </span>
 
             <input 
@@ -1251,7 +1612,19 @@ HTML_DASHBOARD = """<!DOCTYPE html>
       }
     }
 
-    // Scrape Form Submission (Extracts all 106 records across all pages)
+    // Scrape Form Submission (Non-blocking background job + resilient sleep recovery)
+    let activeScrapeJobId = null;
+
+    async function fetchCompletedJob(jobId) {
+      if (jobId) {
+        const resp = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+        if (resp.ok) return await resp.json();
+      }
+      const latestResp = await fetch('/api/jobs/latest');
+      if (latestResp.ok) return await latestResp.json();
+      return null;
+    }
+
     scrapeForm.addEventListener('submit', async (e) => {
       e.preventDefault();
       const url = targetUrlInput.value.trim();
@@ -1261,29 +1634,44 @@ HTML_DASHBOARD = """<!DOCTYPE html>
       detectedDrawer.classList.add('hidden');
       recipesDrawer.classList.add('hidden');
 
+      const clientJobId = (window.crypto && window.crypto.randomUUID)
+        ? window.crypto.randomUUID().replace(/-/g, '')
+        : ('job_' + Date.now() + '_' + Math.random().toString(36).slice(2, 10));
+
+      activeScrapeJobId = clientJobId;
       startTimer();
-      startProgressPolling();
+      startProgressPolling(clientJobId);
 
       try {
-        const resp = await fetch('/api/scrape', {
+        const resp = await fetch('/api/scrape/start', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             url,
+            job_id: clientJobId,
             max_records: parseInt(document.getElementById('optMaxRecords').value) || 1000,
             max_pages: parseInt(document.getElementById('optMaxPages').value) || 50,
             timeout_seconds: parseInt(document.getElementById('optTimeout').value) || 30,
             enrich_details: document.getElementById('optEnrichDetails').checked
           })
         });
-        const job = await resp.json();
-        stopTimer();
-        stopProgressPolling();
-        showResults(job);
+        const startPayload = await resp.json();
+        if (!resp.ok) {
+          activeScrapeJobId = null;
+          stopTimer();
+          stopProgressPolling();
+          statusBar.classList.add('hidden');
+          alert(startPayload.detail || 'Scraping request failed.');
+        }
       } catch (err) {
-        stopTimer();
-        stopProgressPolling();
-        alert(`Scraper error: ${err.message}`);
+        // Keep polling running if server already accepted the job before a transient client/sleep drop
+        console.warn('Transient submit error; checking job progress:', err);
+      }
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && activeScrapeJobId) {
+        pollProgressOnce(activeScrapeJobId);
       }
     });
 
@@ -1299,10 +1687,292 @@ HTML_DASHBOARD = """<!DOCTYPE html>
 
     function showResults(data) {
       statusBar.classList.add('hidden');
+      window.currentJobData = data;
 
       allRecords = data.records || [];
       const count = data.records_count || allRecords.length;
-      document.getElementById('badgeRowCount').innerText = `${count} rows extracted`;
+      const badgeCount = document.getElementById('badgeRowCount');
+      const obs = (data && data.observability) ? data.observability : {};
+      const stageDiag = obs.stage_diagnostics || {};
+      const stageEvents = Array.isArray(stageDiag.events) ? stageDiag.events : [];
+      const rejectedList = Array.isArray(data.rejected_records) ? data.rejected_records : [];
+      const reviewList = Array.isArray(obs.review_records) ? obs.review_records : [];
+      const clsAudit = Array.isArray(obs.classification_audit) ? obs.classification_audit : [];
+      const reviewCount = reviewList.length > 0 ? reviewList.length : clsAudit.filter(c => c && c.action === 'REVIEW').length;
+      const failedStagesCount = stageEvents.filter(e => e && (e.status === 'FAILED' || e.status === 'BLOCKED')).length;
+      const qualityStatus = String(data.quality_status || '').toUpperCase();
+      const compStatus = String(obs.completeness_verification || '').toUpperCase();
+      const compReason = obs.completeness_reason || '';
+      const stopReason = obs.stopping_reason || '';
+      const acct = (obs.phase4_accounting && typeof obs.phase4_accounting === 'object') ? obs.phase4_accounting : {};
+
+      const isReviewRequired = (
+        count === 0 &&
+        (qualityStatus === 'REVIEW_REQUIRED' || data.failure_category === 'CLASSIFICATION_UNCERTAINTY' || reviewCount > 0)
+      );
+      const isFailed = (!isReviewRequired && (count === 0 || data.success === false));
+      const isLowQuality = (!isFailed && !isReviewRequired && qualityStatus === 'LOW_QUALITY');
+      const isPartial = (
+        !isFailed &&
+        !isReviewRequired &&
+        !isLowQuality &&
+        (
+          qualityStatus === 'PARTIAL' ||
+          stageDiag.has_failures === true ||
+          failedStagesCount > 0 ||
+          compStatus === 'PARTIAL'
+        )
+      );
+
+      if (badgeCount) {
+        if (isReviewRequired) {
+          badgeCount.innerText = `Manual Review (${reviewCount})`;
+          badgeCount.className = 'px-3 py-1 rounded-full bg-amber-50 text-amber-800 border border-amber-200 font-mono text-xs font-semibold';
+        } else if (isFailed) {
+          badgeCount.innerText = '0 exhibitors (Failed)';
+          badgeCount.className = 'px-3 py-1 rounded-full bg-rose-50 text-rose-700 border border-rose-200 font-mono text-xs font-semibold';
+        } else if (isLowQuality) {
+          badgeCount.innerText = `${count} rows (Low Quality)`;
+          badgeCount.className = 'px-3 py-1 rounded-full bg-orange-50 text-orange-800 border border-orange-200 font-mono text-xs font-semibold';
+        } else if (isPartial) {
+          badgeCount.innerText = `${count} rows (Partial)`;
+          badgeCount.className = 'px-3 py-1 rounded-full bg-amber-50 text-amber-700 border border-amber-200 font-mono text-xs font-semibold';
+        } else {
+          badgeCount.innerText = `${count} rows extracted`;
+          badgeCount.className = 'px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-mono text-xs font-semibold';
+        }
+      }
+
+      const statusTitleEl = document.getElementById('scrapeStatusTitle');
+      const statusIconEl = document.getElementById('scrapeStatusIcon');
+      if (statusTitleEl && statusIconEl) {
+        if (isReviewRequired) {
+          statusTitleEl.innerText = 'Manual Review Required';
+          statusIconEl.className = 'w-10 h-10 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center flex-shrink-0';
+        } else if (isFailed) {
+          statusTitleEl.innerText = (data.failure_category === 'ACCESS_RESTRICTED') ? 'Access Blocked' : 'Scrape Failed';
+          statusIconEl.className = 'w-10 h-10 rounded-xl bg-rose-100 text-rose-600 flex items-center justify-center flex-shrink-0';
+        } else if (isLowQuality) {
+          statusTitleEl.innerText = 'Low Quality Extraction';
+          statusIconEl.className = 'w-10 h-10 rounded-xl bg-orange-100 text-orange-700 flex items-center justify-center flex-shrink-0';
+        } else if (isPartial) {
+          statusTitleEl.innerText = 'Partial Extraction';
+          statusIconEl.className = 'w-10 h-10 rounded-xl bg-amber-100 text-amber-600 flex items-center justify-center flex-shrink-0';
+        } else {
+          statusTitleEl.innerText = 'Scrape Completed';
+          statusIconEl.className = 'w-10 h-10 rounded-xl bg-emerald-100 text-emerald-600 flex items-center justify-center flex-shrink-0';
+        }
+      }
+
+      const compMetaEl = document.getElementById('scrapeCompletenessMeta');
+      if (compMetaEl) {
+        const metaChips = [];
+        if (compStatus) {
+          const compClass = compStatus === 'VERIFIED'
+            ? 'bg-emerald-100 text-emerald-800'
+            : (compStatus === 'UNVERIFIED' ? 'bg-slate-100 text-slate-700' : 'bg-amber-100 text-amber-800');
+          const compLabel = compStatus === 'UNVERIFIED' ? 'Completeness: Unverified' : `Completeness: ${compStatus}`;
+          metaChips.push(`<span class="px-2 py-0.5 rounded-full ${compClass}" title="${escapeHtml(compReason)}">${escapeHtml(compLabel)}</span>`);
+        }
+        if (qualityStatus && qualityStatus !== 'UNKNOWN') {
+          metaChips.push(`<span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700">Quality: ${escapeHtml(qualityStatus)}</span>`);
+        }
+        if (stopReason && stopReason !== 'COMPLETED_CLEANLY') {
+          metaChips.push(`<span class="px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200">Stopped: ${escapeHtml(stopReason)}</span>`);
+        }
+        if (acct && Object.keys(acct).length > 0) {
+          metaChips.push(`<span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700">Verified: ${acct.verified_exhibitors ?? 0} &bull; Likely: ${acct.likely_exhibitors ?? 0} &bull; Review: ${acct.review_count ?? reviewCount} &bull; Rejected: ${acct.rejected_count ?? rejectedList.length}</span>`);
+        }
+        if (metaChips.length > 0) {
+          compMetaEl.innerHTML = metaChips.join('');
+          compMetaEl.classList.remove('hidden');
+        } else {
+          compMetaEl.innerHTML = '';
+          compMetaEl.classList.add('hidden');
+        }
+      }
+
+      const partialBanner = document.getElementById('partialSuccessBanner');
+      const partialTitle = document.getElementById('partialBannerTitle');
+      const partialSubtitle = document.getElementById('partialBannerSubtitle');
+      const partialCounts = document.getElementById('partialSuccessCounts');
+      if (partialBanner && partialCounts) {
+        const verifiedCount = (acct.verified_exhibitors !== undefined) ? acct.verified_exhibitors : clsAudit.filter(c => c && c.classification === 'VERIFIED_EXHIBITOR' && c.action === 'KEEP').length;
+        const likelyCount = (acct.likely_exhibitors !== undefined) ? acct.likely_exhibitors : Math.max(0, count - verifiedCount);
+        const chips = [
+          `<span class="px-2.5 py-1 rounded-lg bg-emerald-100 text-emerald-800">Verified: ${verifiedCount}</span>`,
+          `<span class="px-2.5 py-1 rounded-lg bg-teal-100 text-teal-800">Likely: ${likelyCount}</span>`,
+          `<span class="px-2.5 py-1 rounded-lg bg-amber-100 text-amber-800">Review: ${reviewCount}</span>`,
+          `<span class="px-2.5 py-1 rounded-lg bg-rose-100 text-rose-800">Rejected: ${rejectedList.length}</span>`,
+          `<span class="px-2.5 py-1 rounded-lg bg-slate-200 text-slate-800">Stage Failures: ${failedStagesCount}</span>`
+        ];
+        if (isReviewRequired) {
+          if (partialTitle) partialTitle.innerText = 'Potential Exhibitors Held for Manual Review';
+          if (partialSubtitle) partialSubtitle.innerText = data.failure_reason || compReason || 'Candidates lacked sufficient deterministic evidence to auto-confirm; review them in Extraction Diagnostics below.';
+          partialBanner.className = 'rounded-2xl p-4 bg-amber-50 border border-amber-200 text-amber-950 shadow-sm';
+          partialCounts.innerHTML = chips.join('');
+          partialBanner.classList.remove('hidden');
+        } else if (isFailed) {
+          if (partialTitle) partialTitle.innerText = (data.failure_category === 'ACCESS_RESTRICTED') ? 'Access Restricted / Blocked' : 'Extraction Failed';
+          if (partialSubtitle) partialSubtitle.innerText = data.failure_reason || 'No exhibitor records could be verified from this page.';
+          partialBanner.className = 'rounded-2xl p-4 bg-rose-50 border border-rose-200 text-rose-950 shadow-sm';
+          partialCounts.innerHTML = chips.join('');
+          partialBanner.classList.remove('hidden');
+        } else if (isLowQuality) {
+          if (partialTitle) partialTitle.innerText = 'Low Quality Extraction Warning';
+          if (partialSubtitle) partialSubtitle.innerText = compReason || 'Extracted records showed low data quality or high duplicate churn. Inspect diagnostics before exporting.';
+          partialBanner.className = 'rounded-2xl p-4 bg-orange-50 border border-orange-200 text-orange-950 shadow-sm';
+          partialCounts.innerHTML = chips.join('');
+          partialBanner.classList.remove('hidden');
+        } else if (isPartial) {
+          if (partialTitle) partialTitle.innerText = 'Partial Extraction Completed';
+          if (partialSubtitle) partialSubtitle.innerText = compReason || 'Valid exhibitors were extracted, but coverage was partial or stopped before completion.';
+          partialBanner.className = 'rounded-2xl p-4 bg-amber-50 border border-amber-200 text-amber-950 shadow-sm';
+          partialCounts.innerHTML = chips.join('');
+          partialBanner.classList.remove('hidden');
+        } else {
+          partialBanner.classList.add('hidden');
+        }
+      }
+
+      const diagPanel = document.getElementById('extractionDiagnosticsPanel');
+      const diagBadge = document.getElementById('diagSummaryBadge');
+      const diagBody = document.getElementById('diagStagesBody');
+      const revSection = document.getElementById('reviewCandidatesSection');
+      const revBody = document.getElementById('reviewCandidatesBody');
+      const rejSection = document.getElementById('rejectedCandidatesSection');
+      const rejBody = document.getElementById('rejectedCandidatesBody');
+      if (diagPanel && diagBody) {
+        if (stageEvents.length > 0 || rejectedList.length > 0 || reviewList.length > 0) {
+          diagPanel.classList.remove('hidden');
+          if (reviewList.length > 0 && count === 0) {
+            diagPanel.open = true;
+          }
+          if (diagBadge) {
+            diagBadge.innerText = `${stageEvents.length} stage(s) • ${reviewList.length} review • ${rejectedList.length} rejected`;
+          }
+          diagBody.innerHTML = stageEvents.map(ev => {
+            const st = escapeHtml(ev.status || 'UNKNOWN');
+            const cat = ev.failure_category ? escapeHtml(ev.failure_category) : '-';
+            const msg = escapeHtml(ev.user_message || '-');
+            const dur = (ev.duration_seconds !== undefined && ev.duration_seconds !== null) ? `${ev.duration_seconds}s` : '-';
+            const retry = (ev.retry_eligible === true) ? 'Yes' : ((ev.retry_eligible === false) ? 'No' : '-');
+            return `<tr>
+              <td class="py-2 pr-3 font-mono font-semibold text-slate-800">${escapeHtml(ev.stage_name || '')}</td>
+              <td class="py-2 pr-3 font-mono">${st}</td>
+              <td class="py-2 pr-3 font-mono text-amber-700">${cat}</td>
+              <td class="py-2 pr-3 text-slate-700">${msg}</td>
+              <td class="py-2 pr-3 font-mono">${ev.extracted_count ?? 0}</td>
+              <td class="py-2 pr-3 font-mono">${ev.verified_count ?? 0}</td>
+              <td class="py-2 pr-3 font-mono">${dur}</td>
+              <td class="py-2 font-mono">${retry}</td>
+            </tr>`;
+          }).join('');
+
+          if (revSection && revBody && reviewList.length > 0) {
+            revSection.classList.remove('hidden');
+            revBody.innerHTML = reviewList.map(item => {
+              const name = escapeHtml(item.company_name || 'Unknown');
+              const conf = (item.confidence !== undefined && item.confidence !== null) ? Number(item.confidence).toFixed(2) : '-';
+              const reasons = Array.isArray(item.reasons) ? item.reasons.join('; ') : '-';
+              const status = escapeHtml(item.status || 'PENDING_REVIEW');
+              return `<tr>
+                <td class="py-2 pr-3 font-semibold text-slate-800">${name}</td>
+                <td class="py-2 pr-3 font-mono text-amber-700">${conf}</td>
+                <td class="py-2 pr-3 text-slate-700">${escapeHtml(reasons)}</td>
+                <td class="py-2 font-mono text-amber-700">${status}</td>
+              </tr>`;
+            }).join('');
+          } else if (revSection) {
+            revSection.classList.add('hidden');
+          }
+
+          if (rejSection && rejBody && rejectedList.length > 0) {
+            rejSection.classList.remove('hidden');
+            rejBody.innerHTML = rejectedList.map(item => {
+              const name = escapeHtml(item.company_name || 'Unknown');
+              const clsObj = (typeof item.classification === 'object' && item.classification !== null) ? item.classification : null;
+              const cat = escapeHtml(clsObj ? (clsObj.classification || clsObj.entity_type || 'REJECTED') : (item.classification || item.category || 'REJECTED'));
+              const reasons = Array.isArray(item.rejection_reasons) ? item.rejection_reasons.join('; ') : (item.rejection_reason || '-');
+              const rawRec = (typeof item.raw_record === 'object' && item.raw_record !== null) ? item.raw_record : {};
+              const src = escapeHtml(item.source_url || rawRec.source_url || item.booth || rawRec.booth || '-');
+              return `<tr>
+                <td class="py-2 pr-3 font-semibold text-slate-800">${name}</td>
+                <td class="py-2 pr-3 font-mono text-rose-700">${cat}</td>
+                <td class="py-2 pr-3 text-slate-700">${escapeHtml(reasons)}</td>
+                <td class="py-2 font-mono text-slate-500 truncate max-w-xs">${src}</td>
+              </tr>`;
+            }).join('');
+          } else if (rejSection) {
+            rejSection.classList.add('hidden');
+          }
+        } else {
+          diagPanel.classList.add('hidden');
+        }
+      }
+
+      // Update Scrape & Database Storage Status Box
+      const summaryBox = document.getElementById('scrapeSummaryBox');
+      if (summaryBox) {
+        summaryBox.classList.remove('hidden');
+        document.getElementById('summaryRecordsCount').innerText = count;
+        document.getElementById('summaryDuration').innerText = `${data.duration_seconds || 0}s`;
+        document.getElementById('summaryPagesCount').innerText = data.pages_scraped || 1;
+        document.getElementById('scrapeStrategyBadge').innerText = data.strategy || 'SCRAPER';
+
+        const dbBox = document.getElementById('dbStorageBox');
+        const dbIcon = document.getElementById('dbStorageIcon');
+        const dbTitle = document.getElementById('dbStorageTitle');
+        const dbSub = document.getElementById('dbStorageSubtitle');
+        const badgeDb = document.getElementById('badgeDbStatus');
+        const badgeDbText = document.getElementById('badgeDbStatusText');
+
+        const dbStatus = String(data.db_status || '').toUpperCase();
+        const dbLinked = data.db_saved_count !== undefined ? data.db_saved_count : count;
+        const dbInserted = data.db_inserted_count || 0;
+
+        if (dbStatus === 'SUCCESS' || dbStatus === 'PERSISTED' || data.strategy === 'postgres_hydrated') {
+          // Stored in Database
+          dbBox.className = 'px-4 py-2.5 rounded-xl border flex items-center space-x-3 bg-emerald-50 border-emerald-200 text-emerald-900 transition-all';
+          dbIcon.className = 'w-8 h-8 rounded-lg bg-emerald-200/70 text-emerald-700 flex items-center justify-center flex-shrink-0';
+          dbTitle.innerText = 'Stored in Database';
+          dbTitle.className = 'text-emerald-700 font-bold';
+          dbSub.className = 'text-[11px] text-emerald-600 font-mono mt-0.5';
+          dbSub.innerText = `PostgreSQL (exhibitor_scraper) • ${dbLinked} records saved (${dbInserted} new)`;
+          
+          if (badgeDb) {
+            badgeDb.className = 'px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-mono text-xs font-semibold flex items-center gap-1.5';
+            badgeDbText.innerText = 'DB: Stored';
+          }
+        } else if (dbStatus === 'DISABLED' || dbStatus === 'SKIPPED') {
+          // Not stored - Persistence disabled
+          dbBox.className = 'px-4 py-2.5 rounded-xl border flex items-center space-x-3 bg-amber-50 border-amber-200 text-amber-900 transition-all';
+          dbIcon.className = 'w-8 h-8 rounded-lg bg-amber-200/70 text-amber-700 flex items-center justify-center flex-shrink-0';
+          dbTitle.innerText = 'Not Stored in Database';
+          dbTitle.className = 'text-amber-800 font-bold';
+          dbSub.className = 'text-[11px] text-amber-700 font-mono mt-0.5';
+          dbSub.innerText = 'Scraped in-memory only (DB persistence disabled)';
+          
+          if (badgeDb) {
+            badgeDb.className = 'px-3 py-1 rounded-full bg-amber-50 text-amber-800 border border-amber-200 font-mono text-xs font-semibold flex items-center gap-1.5';
+            badgeDbText.innerText = 'DB: Not Stored';
+          }
+        } else {
+          // Failed / Error
+          dbBox.className = 'px-4 py-2.5 rounded-xl border flex items-center space-x-3 bg-rose-50 border-rose-200 text-rose-900 transition-all';
+          dbIcon.className = 'w-8 h-8 rounded-lg bg-rose-200/70 text-rose-700 flex items-center justify-center flex-shrink-0';
+          dbTitle.innerText = 'Database Storage Failed';
+          dbTitle.className = 'text-rose-800 font-bold';
+          dbSub.className = 'text-[11px] text-rose-600 font-mono mt-0.5 max-w-sm truncate';
+          dbSub.title = data.db_error || '';
+          dbSub.innerText = data.db_error ? `Error: ${truncate(data.db_error, 75)}` : 'Could not write to PostgreSQL';
+          
+          if (badgeDb) {
+            badgeDb.className = 'px-3 py-1 rounded-full bg-rose-50 text-rose-800 border border-rose-200 font-mono text-xs font-semibold flex items-center gap-1.5';
+            badgeDbText.innerText = 'DB: Failed';
+          }
+        }
+      }
 
       document.getElementById('downloadExcelBtn').href = `/api/download/excel?job_id=${data.job_id}`;
       document.getElementById('downloadCsvBtn').href = `/api/download/csv?job_id=${data.job_id}`;
@@ -1317,7 +1987,28 @@ HTML_DASHBOARD = """<!DOCTYPE html>
       tbody.innerHTML = '';
 
       if (records.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="7" class="py-8 text-center text-slate-400 font-mono text-xs">No records extracted.</td></tr>`;
+        const failureReason = (window.currentJobData && window.currentJobData.failure_reason) 
+          ? window.currentJobData.failure_reason 
+          : 'The target page contains only unverified image logos or event metadata without structured exhibitor directory records, booths, or company profiles.';
+        const failureCat = (window.currentJobData && window.currentJobData.failure_category)
+          ? `<span class="inline-block px-2.5 py-0.5 mb-2.5 text-[11px] font-mono font-bold bg-amber-100 text-amber-800 rounded-md border border-amber-300 uppercase">${escapeHtml(window.currentJobData.failure_category)}</span>`
+          : '';
+        const isReviewOnly = window.currentJobData && window.currentJobData.failure_category === 'CLASSIFICATION_UNCERTAINTY';
+        const emptyTitle = isReviewOnly ? 'Potential Exhibitors Require Manual Review' : 'Cannot Extract Exhibitor Directory';
+        tbody.innerHTML = `<tr><td colspan="7" class="py-12 text-center">
+          <div class="max-w-lg mx-auto p-5 rounded-2xl bg-amber-50/90 border border-amber-200 text-amber-950 shadow-sm text-left">
+            <div class="flex items-start gap-3">
+              <div class="w-8 h-8 rounded-lg bg-amber-200/80 text-amber-800 flex items-center justify-center flex-shrink-0 mt-0.5">
+                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>
+              </div>
+              <div class="flex-1">
+                <div class="font-bold text-sm text-amber-900 mb-1">${emptyTitle}</div>
+                ${failureCat}
+                <div class="text-xs text-amber-800/90 leading-relaxed font-sans">${escapeHtml(failureReason)}</div>
+              </div>
+            </div>
+          </div>
+        </td></tr>`;
         return;
       }
 
@@ -1382,21 +2073,45 @@ HTML_DASHBOARD = """<!DOCTYPE html>
       clearInterval(timerInterval);
     }
 
-    function startProgressPolling() {
-      pollInterval = setInterval(async () => {
-        try {
-          const resp = await fetch('/api/scrape/progress');
-          const st = await resp.json();
-          if (st.phase) document.getElementById('livePhaseBadge').innerText = st.phase;
-          if (st.message) document.getElementById('statusMsg').innerText = st.message;
-          if (st.percent) document.getElementById('liveProgressBar').style.width = `${st.percent}%`;
-          if (st.stats) {
-            document.getElementById('liveStatPages').innerText = st.stats.pages_visited || 0;
-            document.getElementById('liveStatRecords').innerText = st.stats.records_discovered || 0;
-            document.getElementById('liveStatEnriched').innerText = `${st.stats.detail_pages_fetched || 0} / ${st.stats.detail_links_found || 0}`;
+    async function pollProgressOnce(jobId) {
+      const progressUrl = jobId
+        ? `/api/scrape/progress?job_id=${encodeURIComponent(jobId)}`
+        : '/api/scrape/progress';
+      try {
+        const resp = await fetch(progressUrl);
+        if (!resp.ok) return;
+        const st = await resp.json();
+        if (st.phase) document.getElementById('livePhaseBadge').innerText = st.phase;
+        if (st.message) document.getElementById('statusMsg').innerText = st.message;
+        if (st.percent !== undefined) document.getElementById('liveProgressBar').style.width = `${st.percent}%`;
+
+        const pagesVal = st.pages_scraped ?? (st.stats ? st.stats.pages_visited : 0) ?? 0;
+        const recsVal = st.records_found ?? (st.stats ? st.stats.records_discovered : 0) ?? 0;
+        const detDone = st.details_done ?? (st.stats ? st.stats.detail_pages_fetched : 0) ?? 0;
+        const detTotal = st.details_total ?? (st.stats ? st.stats.detail_links_found : 0) ?? 0;
+        document.getElementById('liveStatPages').innerText = pagesVal;
+        document.getElementById('liveStatRecords').innerText = recsVal;
+        document.getElementById('liveStatEnriched').innerText = `${detDone} / ${detTotal}`;
+
+        if (!st.active && (st.phase === 'COMPLETE' || st.phase === 'ERROR' || st.phase === 'REVIEW_REQUIRED' || st.phase === 'FAILED' || st.phase === 'BLOCKED' || st.phase === 'CANCELLED')) {
+          stopProgressPolling();
+          stopTimer();
+          const finishedJobId = activeScrapeJobId || jobId;
+          activeScrapeJobId = null;
+          const job = await fetchCompletedJob(finishedJobId);
+          if (job) {
+            showResults(job);
+          } else if (st.phase === 'ERROR') {
+            statusBar.classList.add('hidden');
+            alert(st.message || 'Scraping failed.');
           }
-        } catch (e) {}
-      }, 1000);
+        }
+      } catch (e) {}
+    }
+
+    function startProgressPolling(jobId) {
+      stopProgressPolling();
+      pollInterval = setInterval(() => pollProgressOnce(jobId), 1000);
     }
 
     function stopProgressPolling() {

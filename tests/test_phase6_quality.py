@@ -350,7 +350,7 @@ def test_budget_limited_pagination_marked_partial(monkeypatch):
         return type("Resp", (), {
             "ok": True,
             "status_code": 200,
-            "text": f'<a href="/exhibitor/item{page_num}">Company {page_num}</a>'
+            "text": f'<table><thead><tr><th>Company</th><th>Booth</th></tr></thead><tbody><tr><td><a href="/exhibitor/item{page_num}">Company {page_num}</a></td><td>P-{page_num}</td></tr></tbody></table>'
                     f'<a href="https://example.com/exhibitors?page={page_num+1}">Next</a>',
             "json": lambda self: {"items": [{"name": f"Company {page_num}"}], "total_pages": 10},
         })()
@@ -359,7 +359,7 @@ def test_budget_limited_pagination_marked_partial(monkeypatch):
 
     def mock_discover(url):
         p = SiteProfile(url=url, is_html=True)
-        p.initial_content = '<a href="/exhibitor/item1">Company 1</a><a href="https://example.com/exhibitors?page=2">Next</a>'
+        p.initial_content = '<table><thead><tr><th>Company</th><th>Booth</th></tr></thead><tbody><tr><td><a href="/exhibitor/item1">Company 1</a></td><td>P-1</td></tr></tbody></table><a href="https://example.com/exhibitors?page=2">Next</a>'
         p.has_detail_links = True
         p.detail_links = ["https://example.com/exhibitor/item1"]
         p.has_pagination = True
@@ -487,7 +487,7 @@ def test_iframe_regression(monkeypatch):
                 "url": url,
                 "status_code": 200,
                 "headers": {"Content-Type": "text/html"},
-                "content": '<a href="/exhibitor/frame-co">Frame Co</a>',
+                "content": '<table><thead><tr><th>Company</th><th>Booth</th></tr></thead><tbody><tr><td><a href="/exhibitor/frame-co">Frame Co</a></td><td>F-1</td></tr></tbody></table>',
             }
         return {
             "url": url,

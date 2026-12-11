@@ -1137,6 +1137,7 @@ def enrich_records(
     budget: ScrapeBudget,
     current_requests: int,
     max_enrich: Optional[int] = None,
+    job_id: Optional[str] = None,
 ) -> tuple[list[ExhibitorRecord], int]:
     """
     Deterministically enrich records that have a detail_url with website, address,
@@ -1288,11 +1289,33 @@ def enrich_records(
 
     spa_playwright = None
     spa_browser = None
+    spa_context = None
     spa_page = None
 
+    from concurrent.futures import ThreadPoolExecutor, as_completed
     from app.core.progress import progress_tracker
-    eligible_count = sum(1 for r in records if r.detail_url)
-    total_to_enrich = min(eligible_count, limit)
+
+    if progress_tracker.is_cancelled(job_id):
+        return records, requests_made
+
+    eligible_indices: list[int] = []
+    unique_urls: list[str] = []
+    seen_urls: set[str] = set()
+    for i, rec in enumerate(records):
+        if len(unique_urls) >= limit:
+            break
+        if not rec.detail_url:
+            continue
+        if any(k in (rec.detail_url or "").lower() or k in (rec.source_url or "").lower() for k in ["mmiconnect", "swapcard", "cphieventplanner"]):
+            continue
+        if rec.website and rec.address and rec.description:
+            continue
+        eligible_indices.append(i)
+        if rec.detail_url not in cache and rec.detail_url not in seen_urls:
+            seen_urls.add(rec.detail_url)
+            unique_urls.append(rec.detail_url)
+
+    total_to_enrich = len(unique_urls)
     if total_to_enrich > 0:
         progress_tracker.update(
             phase="ENRICHMENT",
@@ -1300,83 +1323,125 @@ def enrich_records(
             percent=60,
             details_done=0,
             details_total=total_to_enrich,
+            job_id=job_id,
         )
 
+    req_timeout = min(float(getattr(budget, "timeout_seconds", 10.0) or 10.0), 10.0)
+    spa_candidates: list[str] = []
+
+    def _fetch_and_parse(d_url: str) -> tuple[str, dict, bool]:
+        if progress_tracker.is_cancelled(job_id):
+            return d_url, {}, False
+        try:
+            resp = fetch_url(d_url, timeout=req_timeout)
+            content = resp.content if hasattr(resp, "content") else resp.get("content", "")
+            final_url = resp.final_url if hasattr(resp, "final_url") else resp.get("url", d_url)
+            d_data = extract_detail_fields(content, final_url)
+            c_low = (content or "").lower()
+            has_spa = bool(
+                '<div id="root"' in c_low
+                or '<div id="__next"' in c_low
+                or "/_next/" in c_low
+                or "/static/chunks/" in c_low
+                or "/assets/index-" in c_low
+            )
+            is_graphql_spa = any(k in d_url.lower() for k in ["swapcard", "cphieventplanner", "mmiconnect"])
+            needs_spa = has_spa and not is_graphql_spa and (not d_data.get("website") or not d_data.get("booth"))
+            return d_url, d_data, needs_spa
+        except Exception:
+            return d_url, {}, False
+
     try:
-        for i, rec in enumerate(records):
-            if requests_made >= limit:
-                break
-
-            # Only enrich if detail_url is present and key fields are missing
-            if not rec.detail_url:
-                continue
-            # MMIConnect and Swapcard records are already fully enriched via their respective GraphQL APIs
-            if any(k in (rec.detail_url or "").lower() or k in (rec.source_url or "").lower() for k in ["mmiconnect", "swapcard", "cphieventplanner"]):
-                continue
-            if rec.website and rec.address and rec.description:
-                continue
-
+        if total_to_enrich == 1:
+            d_url, d_data, needs_spa = _fetch_and_parse(unique_urls[0])
+            requests_made += 1
+            cache[d_url] = d_data
+            if needs_spa:
+                spa_candidates.append(d_url)
             progress_tracker.update(
                 phase="ENRICHMENT",
-                message=f"Enriching profile {requests_made + 1}/{total_to_enrich}: {rec.company_name}",
-                percent=60 + int((requests_made / max(1, total_to_enrich)) * 35),
-                details_done=requests_made + 1,
-                details_total=total_to_enrich,
-                log_entry=f"Enriching [{requests_made + 1}/{total_to_enrich}]: {rec.company_name}",
+                message=f"Enriching profile 1/1...",
+                percent=95,
+                details_done=1,
+                details_total=1,
+                job_id=job_id,
             )
-
-            detail_url = rec.detail_url
-            if detail_url in cache:
-                detail_data = cache[detail_url]
-            else:
-                try:
-                    resp = fetch_url(detail_url, timeout=budget.timeout_seconds)
+        elif total_to_enrich > 1:
+            max_workers = min(8, total_to_enrich)
+            pool = ThreadPoolExecutor(max_workers=max_workers)
+            try:
+                future_map = {pool.submit(_fetch_and_parse, u): u for u in unique_urls}
+                done_count = 0
+                for fut in as_completed(future_map):
+                    if progress_tracker.is_cancelled(job_id):
+                        pool.shutdown(wait=False, cancel_futures=True)
+                        break
+                    d_url, d_data, needs_spa = fut.result()
                     requests_made += 1
-                    content = (
-                        resp.content
-                        if hasattr(resp, "content")
-                        else resp.get("content", "")
-                    )
-                    final_url = (
-                        resp.final_url
-                        if hasattr(resp, "final_url")
-                        else resp.get("url", detail_url)
-                    )
-                    detail_data = extract_detail_fields(content, final_url)
+                    done_count += 1
+                    cache[d_url] = d_data
+                    if needs_spa:
+                        spa_candidates.append(d_url)
+                    if done_count == total_to_enrich or done_count % 5 == 0:
+                        progress_tracker.update(
+                            phase="ENRICHMENT",
+                            message=f"Enriching profiles {done_count}/{total_to_enrich}...",
+                            percent=60 + int((done_count / max(1, total_to_enrich)) * 35),
+                            details_done=done_count,
+                            details_total=total_to_enrich,
+                            job_id=job_id,
+                        )
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
 
-                    # Check if page is an SPA shell with missing key data
-                    has_spa = bool(
-                        "<div id=\"root\"" in content.lower()
-                        or "<div id=\"__next\"" in content.lower()
-                        or "/_next/" in content.lower()
-                        or "/static/chunks/" in content.lower()
-                        or "/assets/index-" in content.lower()
+        # Sequential Playwright SPA fallback only for detected JS-shell detail pages
+        for d_url in spa_candidates:
+            if progress_tracker.is_cancelled(job_id):
+                break
+            try:
+                if spa_page is None:
+                    from playwright.sync_api import sync_playwright
+                    spa_playwright = sync_playwright().start()
+                    spa_browser = spa_playwright.chromium.launch(
+                        headless=True,
+                        args=["--disable-dev-shm-usage", "--no-sandbox"],
                     )
-                    is_graphql_spa = any(k in detail_url.lower() for k in ["swapcard", "cphieventplanner", "mmiconnect"])
-                    if has_spa and not is_graphql_spa and (not detail_data.get("website") or not detail_data.get("booth")) :
+                    spa_context = spa_browser.new_context(ignore_https_errors=False)
+                    spa_page = spa_context.new_page()
+
+                    def _spa_route_handler(route):
+                        if route.request.resource_type in {"image", "media", "font"}:
+                            try:
+                                route.abort("blockedbyclient")
+                            except Exception:
+                                pass
+                            return
                         try:
-                            if spa_page is None:
-                                from playwright.sync_api import sync_playwright
-                                spa_playwright = sync_playwright().start()
-                                spa_browser = spa_playwright.chromium.launch(headless=True)
-                                spa_page = spa_browser.new_page()
-
-                            spa_page.goto(detail_url, wait_until="domcontentloaded", timeout=8000)
-                            spa_page.wait_for_timeout(800)
-                            rendered_content = spa_page.content()
-                            browser_detail = extract_detail_fields(rendered_content, spa_page.url)
-                            if browser_detail:
-                                for k, v in browser_detail.items():
-                                    if v and not detail_data.get(k):
-                                        detail_data[k] = v
+                            route.continue_()
                         except Exception:
                             pass
 
-                    cache[detail_url] = detail_data
-                except Exception:
-                    detail_data = {}
-                    cache[detail_url] = {}
+                    spa_page.route("**/*", _spa_route_handler)
 
+                spa_page.goto(d_url, wait_until="domcontentloaded", timeout=8000)
+                try:
+                    spa_page.wait_for_load_state("networkidle", timeout=3000)
+                except Exception:
+                    pass
+                rendered_content = spa_page.content()
+                browser_detail = extract_detail_fields(rendered_content, spa_page.url)
+                if browser_detail:
+                    existing = cache.get(d_url) or {}
+                    for k, v in browser_detail.items():
+                        if v and not existing.get(k):
+                            existing[k] = v
+                    cache[d_url] = existing
+            except Exception:
+                pass
+
+        for i in eligible_indices:
+            rec = records[i]
+            detail_data = cache.get(rec.detail_url or "", {})
             if not detail_data:
                 continue
 
@@ -1437,6 +1502,16 @@ def enrich_records(
                 )
             )
     finally:
+        if spa_page:
+            try:
+                spa_page.close()
+            except Exception:
+                pass
+        if spa_context:
+            try:
+                spa_context.close()
+            except Exception:
+                pass
         if spa_browser:
             try:
                 spa_browser.close()

@@ -44,6 +44,8 @@ def normalize_company_name(name: Optional[str]) -> str:
         return ""
     # Strip accidental outer quotes
     cleaned = cleaned.strip("\"'`*")
+    # Strip leading badge text (e.g. 'Premium Goodrich Maritime Pvt. Ltd.')
+    cleaned = re.sub(r'^(?:premium|featured|verified)\s+', '', cleaned, flags=re.I).strip()
     # Clean trailing generic artifact words from image alt attributes (e.g. 'Company Name logo')
     sub = re.sub(r'(?i)\s+(?:logo|image|icon)$', '', cleaned).strip()
     if len(sub) >= 2:
@@ -257,6 +259,23 @@ IGNORED_FILE_EXTENSIONS = (
     ".css", ".js", ".ico", ".webmanifest",
 )
 
+SCRIPT_PAGE_EXTENSIONS = frozenset({
+    "aspx", "asp", "php", "jsp", "jspx", "cfm", "cgi", "html", "htm", "shtml",
+})
+
+PLACEHOLDER_WEBSITE_HOSTS = frozenset({
+    "entersite.com", "www.entersite.com", "sendpage.aspx",
+})
+
+
+def _is_bare_script_filename(cleaned: str) -> bool:
+    low = cleaned.lower()
+    if low.startswith(("http://", "https://", "www.")) or "/" in low:
+        return False
+    if "." not in low:
+        return False
+    return low.rsplit(".", 1)[-1] in SCRIPT_PAGE_EXTENSIONS
+
 
 def is_domain_or_url(text: Optional[str]) -> bool:
     """
@@ -270,6 +289,8 @@ def is_domain_or_url(text: Optional[str]) -> bool:
     if not cleaned or " " in cleaned or "@" in cleaned:
         return False
     if cleaned.lower().endswith(IGNORED_FILE_EXTENSIONS):
+        return False
+    if _is_bare_script_filename(cleaned):
         return False
     if re.match(r"^(?:https?://|www\.)", cleaned, re.IGNORECASE):
         return True
@@ -327,6 +348,8 @@ def normalize_website(url: Optional[str]) -> Optional[str]:
         return None
     if cleaned.lower().endswith(IGNORED_FILE_EXTENSIONS):
         return None
+    if _is_bare_script_filename(cleaned):
+        return None
     if not DOMAIN_OR_URL_PATTERN.match(cleaned):
         return None
 
@@ -340,6 +363,8 @@ def normalize_website(url: Optional[str]) -> Optional[str]:
             return None
         netloc = parsed.netloc.lower()
         if not netloc or "." not in netloc:
+            return None
+        if netloc in PLACEHOLDER_WEBSITE_HOSTS or netloc.rsplit(".", 1)[-1] in SCRIPT_PAGE_EXTENSIONS:
             return None
 
         path = parsed.path
@@ -538,6 +563,8 @@ def normalize_api_record(
     company_name = _get_str_field(
         effective,
         [
+            "post_title",
+            "postTitle",
             "c",
             "company_name",
             "companyName",

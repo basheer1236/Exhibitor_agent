@@ -1,5 +1,6 @@
 import json
 import re
+from typing import Any, Optional
 from bs4 import BeautifulSoup
 from urllib.parse import urlparse, urljoin
 
@@ -73,6 +74,8 @@ GLOBAL_LAYOUT_CLASS_KEYWORDS = [
     "site-footer", "site-header", "page-footer", "page-header",
     "main-footer", "main-header", "tg-footer", "tg-header",
     "footercolumn", "footer-widget", "topmenu", "topbar", "top-bar",
+    "main_menu", "main-menu", "menu-main", "menu_container", "menu-container",
+    "hover_menu", "menu-item", "nav-menu", "navbar",
     "contactinfo-box", "about-organizer", "organizer-contact",
     "offcanvas", "off-canvas", "drawer", "sidebar-menu", "mobile-menu",
     "tree-filter", "tree-filters", "tree-wrapper", "filtercontainer", "filter-container",
@@ -84,8 +87,8 @@ GLOBAL_LAYOUT_CLASS_KEYWORDS = [
 
 
 def _is_inside_global_layout(el) -> bool:
-    for p in el.parents:
-        if p.name in ("html", "body", "[document]"):
+    for p in [el] + list(el.parents):
+        if not getattr(p, "name", None) or p.name in ("html", "body", "[document]"):
             continue
         if p.name in GLOBAL_LAYOUT_TAGS:
             p_cls = " ".join(p.get("class", [])).lower()
@@ -119,7 +122,7 @@ SOCIAL_REGEX = re.compile(
 )
 
 BOOTH_ONLY_REGEX = re.compile(
-    r"^(?:hall|stall|booth|stand|pavilion)\b\s*(?:no\.?|number|#)?\s*[:\-–]?\s*[A-Za-z0-9\-/]+(?:\s*[/|,\-]\s*(?:hall|stall|booth|stand|pavilion)?\s*(?:no\.?|number|#)?\s*[:\-–]?\s*[A-Za-z0-9\-/]+)*$",
+    r"^(?:hall|stall|booth|stand|pavilion|confexhall|boulevard|passage)\b\s*(?:no\.?|number|#)?\s*[:\-–]?\s*[A-Za-z0-9.\-/]+(?:\s*(?:[/|,\-]|\s)\s*(?:hall|stall|booth|stand|pavilion|confexhall|boulevard|passage)?\s*(?:no\.?|number|#)?\s*[:\-–]?\s*[A-Za-z0-9.\-/]+)*$",
     re.IGNORECASE,
 )
 
@@ -153,6 +156,8 @@ DISALLOWED_EXACT_NAMES = {
     "add to calendar", "opening times", "opening hours", "themes & events",
     "planning & preparation", "press & media", "press information", "advert",
     "advertisement", "advertising", "sponsored", "texpertise network", "sustainability",
+    "featured", "featured exhibitor", "featured exhibitors", "featured sponsor", "featured sponsors",
+    "new exhibitor", "view", "view all", "see all", "learn more",
     "exhibitor feedback", "exhibitor enquiry", "exhibitor inquiry",
     "visitor enquiry", "visitor registration", "buyer registration",
     "enquire now", "enquiry now", "inquire now", "inquiry now",
@@ -192,6 +197,7 @@ DISALLOWED_PREFIXES = (
     "exhibitor feedback", "exhibitor enquiry", "exhibitor inquiry",
     "visitor enquiry", "visitor registration", "buyer registration",
     "reserve your ", "get a pod",
+    "exhibit in ", "exhibit at ", "exhibiting at ", "exhibit with ",
     "[email",
 )
 
@@ -282,6 +288,10 @@ def _is_valid_company_name(name: str) -> bool:
     ]) and not any(name_lower.endswith(abbr) for abbr in CORP_ABBR_ENDINGS):
         return False
     # Reject directory titles, registration/feedback forms, and CTA phrases
+    if re.search(r"^(?:our\s+|all\s+|key\s+|featured\s+|previous\s+|past\s+|confirmed\s+)?exhibitors?(?:\s+(?:&|and)\s+(?:partners?|sponsors?))?(?:\s+20\d\d)?$", name_lower):
+        return False
+    if re.search(r"^(?:previous|past|confirmed|featured)\s+(?:exhibitors?|sponsors?|partners?)(?:\s+(?:&|and)\s+(?:partners?|sponsors?))?(?:\s+20\d\d)?$", name_lower):
+        return False
     if re.search(r"\b(?:exhibitors?|visitors?|buyers?)\s+(?:feedback|enquiry|enquiries|inquiry|inquiries|registration|portal)\b", name_lower):
         return False
     if re.search(r"\b(?:exhibitors?)\s+(?:list|directory|profiles?|catalog|catalogue)\b", name_lower):
@@ -309,6 +319,12 @@ def _is_valid_company_name(name: str) -> bool:
     if re.search(r"\b(?:exhibitors?|companies|brands?)\s*(?:&|and|\+)\s*(?:products?|services?|profiles?)\b", name_lower):
         return False
     if re.search(r"\b(?:take\s+part|participate\s+in|join\s+us|attend\s+the|register\s+now|book\s+now)\b", name_lower):
+        return False
+    # Reject generic event, summit, conference, and expo titles (e.g. 'Tech Summit', 'Global Expo 2026')
+    if re.search(r"\b(?:tech|global|annual|international|national|regional|business|industry|trade|startup|ai|web3)\s+(?:summit|expo|conference|conclave|symposium|forum|exhibition)\b", name_lower) and not any(name_lower.endswith(abbr) for abbr in CORP_ABBR_ENDINGS):
+        return False
+    # Reject product category / industry sector listings (e.g. 'Agrochemicals & Intermediates', 'Dyes, Pigments, Textile Chemicals')
+    if re.search(r"^(?:consultancy\s+services|financial\s+(?:&|and)\s+insurance\s+services|data\s+services|industry\s+association|water\s+treatment\s+chemicals|speciality\s+chemicals|fine\s+chemicals|plastics\s+additives|contract\s+manufacturing|custom\s+synthesis)\b", name_lower) and not any(name_lower.endswith(abbr) for abbr in CORP_ABBR_ENDINGS):
         return False
     if SOCIAL_REGEX.match(name_clean):
         return False
@@ -394,10 +410,36 @@ def _extract_from_card(card, source_url: str, base_host: str) -> ExhibitorRecord
     if not company_name or not _is_valid_company_name(company_name):
         company_name = None
 
+    _CARD_BADGE_CLASS_MARKERS = (
+        "badge", "tag", "chip", "pill", "ribbon", "flag", "status",
+        "btn", "button", "icon", "nav", "cta",
+    )
+    _CARD_UI_BADGE_TEXTS = {
+        "featured", "featured exhibitor", "featured exhibitors", "featured sponsor",
+        "featured sponsors", "new", "new exhibitor", "sponsored", "sponsor",
+        "view", "view all", "see all", "learn more", "read more",
+    }
+
+    def _is_badge_or_ui_element(el, text: str) -> bool:
+        t_low = " ".join((text or "").strip().split()).lower()
+        if t_low in _CARD_UI_BADGE_TEXTS:
+            return True
+        el_cls = (" ".join(el.get("class", [])) + " " + str(el.get("id", ""))).lower()
+        if any(m in el_cls for m in _CARD_BADGE_CLASS_MARKERS):
+            # Allow headings unless they explicitly carry badge/pill/ribbon/button classes
+            if el.name in ("h1", "h2", "h3", "h4", "h5", "h6") and not any(
+                b in el_cls for b in ("badge", "pill", "ribbon", "btn", "button", "tag", "chip")
+            ):
+                return False
+            return True
+        return False
+
     # Priority 1: Headings
     if not company_name:
         for h in card.find_all(["h1", "h2", "h3", "h4", "h5", "h6"]):
             h_text = h.get_text(" ", strip=True)
+            if _is_badge_or_ui_element(h, h_text):
+                continue
             if _is_valid_company_name(h_text):
                 company_name = h_text
                 break
@@ -412,6 +454,8 @@ def _extract_from_card(card, source_url: str, base_host: str) -> ExhibitorRecord
                 if any(ign in el_cls for ign in ["btn", "button", "icon"]):
                     continue
                 el_text = el.get_text(" ", strip=True)
+                if _is_badge_or_ui_element(el, el_text):
+                    continue
                 if _is_valid_company_name(el_text):
                     company_name = el_text
                     break
@@ -421,6 +465,8 @@ def _extract_from_card(card, source_url: str, base_host: str) -> ExhibitorRecord
         candidate_anchors = []
         for a in card.find_all("a", href=True):
             a_text = a.get_text(" ", strip=True)
+            if _is_badge_or_ui_element(a, a_text):
+                continue
             if _is_valid_company_name(a_text):
                 a_cls = " ".join(a.get("class", []))
                 is_avatar = any(k in a_cls for k in ["avatar", "rounded-full", "h-1", "h-2", "w-1", "w-2"]) or (len(a_text) <= 2 and a_text.isupper())
@@ -433,6 +479,8 @@ def _extract_from_card(card, source_url: str, base_host: str) -> ExhibitorRecord
     if not company_name:
         for line in card.stripped_strings:
             line_str = line.strip()
+            if line_str.lower() in _CARD_UI_BADGE_TEXTS:
+                continue
             if _is_valid_company_name(line_str):
                 if (
                     not HALL_REGEX.search(line_str)
@@ -449,6 +497,19 @@ def _extract_from_card(card, source_url: str, base_host: str) -> ExhibitorRecord
                 "logo", "image", "photo", "banner", "sponsor", "exhibitor",
                 "media partner", "partner", "icon", "avatar", "placeholder",
             }:
+                # If image has alt text, but the card has no other details at all:
+                # require the alt text to look like a real company name (e.g. multi-word or capitalized or corporate suffix)
+                # rather than a raw lowercase image file slug like "globus", "axis", "care", "dat", "ski", "half"
+                has_card_metadata = bool(labeled_fields or card.find("a", href=True) or any(k in card.get_text() for k in ["hall", "booth", "stand", "stall"]))
+                words = alt_text.split()
+                is_legit_company = (
+                    any(alt_text.lower().endswith(s) for s in CORP_ABBR_ENDINGS)
+                    or (len(words) >= 2 and any(w[0].isupper() for w in words if w))
+                    or (alt_text.isupper() and len(alt_text) >= 3)
+                )
+                if not has_card_metadata and not is_legit_company:
+                    # Skip raw lowercase single-word image file slugs in image walls
+                    continue
                 company_name = alt_text
                 break
 
@@ -458,14 +519,25 @@ def _extract_from_card(card, source_url: str, base_host: str) -> ExhibitorRecord
     # 2. Hall and Stall / Booth from structured elements, then card text
     card_text = card.get_text(" ", strip=True)
     hall = labeled_fields.get("hall no") or labeled_fields.get("hall")
-    if hall and hall.lower() in {"details", "detail", "info", "information", "no", "number", "location"}:
-        hall = None
     booth = (
         labeled_fields.get("stand no")
         or labeled_fields.get("stand")
         or labeled_fields.get("booth no")
         or labeled_fields.get("booth")
     )
+    if hall and any(k in hall.lower() for k in ["booth", "stand", "stall", "|", ","]):
+        if not booth:
+            m_b = BOOTH_REGEX.search(hall)
+            if m_b:
+                booth = m_b.group(1).strip()
+        m_h = HALL_REGEX.search(hall)
+        if m_h:
+            hall = m_h.group(1).strip()
+        else:
+            hall = re.split(r"[,|\-–]", hall)[0].strip()
+
+    if hall and hall.lower() in {"details", "detail", "info", "information", "no", "number", "location"}:
+        hall = None
     if booth and (booth.lower() in NON_BOOTH_WORDS or booth.lower() in {"details", "detail", "info", "information", "no", "number", "location", "space"}):
         booth = None
 
@@ -890,6 +962,7 @@ def _extract_from_tables(
     soup: BeautifulSoup,
     source_url: str,
     exclude_containers: list | None = None,
+    context_out: list | None = None,
 ) -> list[ExhibitorRecord]:
     records = []
     last_table_schema = None
@@ -899,13 +972,18 @@ def _extract_from_tables(
         if exclude_container_ids and any(id(p) in exclude_container_ids for p in table.parents):
             continue
         # Skip form tables (tables used for input forms / contact forms)
-        if table.find_parent("form") is not None:
-            continue
+        # Note: ASP.NET WebForms wraps the entire document in a single <form id="form1">.
+        # Only skip if the table itself contains form controls, or if it is a small table inside an actual input form.
         if len(table.find_all(["input", "textarea", "select"])) >= 2:
             continue
         all_table_rows = table.find_all("tr")
         if not all_table_rows:
             continue
+        parent_form = table.find_parent("form")
+        if parent_form is not None:
+            form_inputs = parent_form.find_all(["input", "textarea", "select"])
+            if len(all_table_rows) < 5 and len(form_inputs) >= 2:
+                continue
 
         best_header_idx = None
         best_schema = None
@@ -981,17 +1059,106 @@ def _extract_from_tables(
             if company_idx is not None and score > best_score:
                 best_score = score
                 best_header_idx = r_idx
-                best_schema = (company_idx, booth_idx, hall_idx, web_idx, email_idx, phone_idx, address_idx, country_idx, product_idx)
+
+                # Check for multi-column (dual-column / parallel) tables: e.g. [Company, Booth, Company, Booth]
+                def _is_company_h(text: str) -> bool:
+                    if any(k in text for k in [
+                        "contact", "person", "representative", "manager", "director",
+                        "website", "web", "url", "domain", "link",
+                        "email", "phone", "mobile",
+                        "product", "item", "service", "brand", "category",
+                        "booth", "stall", "stand", "hall", "address", "country", "city", "state"
+                    ]):
+                        return False
+                    return any(k in text for k in ["company", "exhibitor", "firm", "participant", "name", "organization", "agency"])
+
+                company_indices = [
+                    idx for idx, h in enumerate(headers)
+                    if _is_company_h(h)
+                ]
+                if len(company_indices) > 1:
+                    schema_groups = []
+                    for i, c_start in enumerate(company_indices):
+                        next_c = company_indices[i + 1] if i + 1 < len(company_indices) else len(headers)
+                        window_range = range(c_start, next_c)
+
+                        b_idx = next((idx for idx in window_range if any(k in headers[idx] for k in ["stall", "booth", "stand"])), None)
+                        h_idx = next((idx for idx in window_range if any(k in headers[idx] for k in ["hall", "pavilion", "location", "hangar"])), None)
+                        w_idx = next((idx for idx in window_range if any(k in headers[idx] for k in ["website", "web", "url", "domain"])), None)
+                        em_idx = next((idx for idx in window_range if "email" in headers[idx]), None)
+                        ph_idx = next((idx for idx in window_range if any(k in headers[idx] for k in ["phone", "mobile", "contact"])), None)
+                        a_idx = next((idx for idx in window_range if any(k in headers[idx] for k in ["address", "street", "city", "state", "postal", "zip"])), None)
+                        ctry_idx = next((idx for idx in window_range if any(k in headers[idx] for k in ["country", "nation", "origin"])), None)
+                        p_idx = next((idx for idx in window_range if any(k in headers[idx] for k in ["product", "products", "category", "categories", "segment", "profile"])), None)
+
+                        schema_groups.append((c_start, b_idx, h_idx, w_idx, em_idx, ph_idx, a_idx, ctry_idx, p_idx))
+                    best_schema = schema_groups
+                else:
+                    best_schema = [(company_idx, booth_idx, hall_idx, web_idx, email_idx, phone_idx, address_idx, country_idx, product_idx)]
 
         if best_header_idx is not None:
             last_table_schema = best_schema
-            company_idx, booth_idx, hall_idx, web_idx, email_idx, phone_idx, address_idx, country_idx, product_idx = best_schema
+            schema_groups = best_schema
             rows = all_table_rows[best_header_idx + 1:]
         elif last_table_schema is not None:
             # Continuation table in paginated/tabbed directory layout
-            company_idx, booth_idx, hall_idx, web_idx, email_idx, phone_idx, address_idx, country_idx, product_idx = last_table_schema
+            schema_groups = last_table_schema if isinstance(last_table_schema, list) else [last_table_schema]
             rows = all_table_rows
         else:
+            # Check for HTML5 data-* attribute backed rows (e.g. <tr data-name="..." data-booth="...">)
+            data_attr_rows = []
+            for r in all_table_rows:
+                attrs = r.attrs
+                name = (
+                    attrs.get("data-name")
+                    or attrs.get("data-company")
+                    or attrs.get("data-title")
+                    or attrs.get("data-exhibitor")
+                    or attrs.get("data-firm")
+                )
+                if name and _is_valid_company_name(name.strip()):
+                    booth = (
+                        attrs.get("data-booth")
+                        or attrs.get("data-stand")
+                        or attrs.get("data-stall")
+                    )
+                    hall = (
+                        attrs.get("data-hall")
+                        or attrs.get("data-pavilion")
+                    )
+                    country = (
+                        attrs.get("data-country")
+                        or attrs.get("data-location")
+                        or attrs.get("data-city")
+                    )
+                    category = (
+                        attrs.get("data-sector")
+                        or attrs.get("data-category")
+                        or attrs.get("data-segment")
+                    )
+                    website = (
+                        attrs.get("data-url")
+                        or attrs.get("data-website")
+                        or attrs.get("data-link")
+                    )
+                    data_attr_rows.append(
+                        normalize_record(
+                            ExhibitorRecord(
+                                company_name=name.strip(),
+                                booth=booth.strip() if booth else None,
+                                hall=hall.strip() if hall else None,
+                                country=country.strip() if country else None,
+                                category=[category.strip()] if category else [],
+                                website=website.strip() if website else None,
+                                source_url=source_url,
+                                confidence=0.9,
+                            )
+                        )
+                    )
+            if len(data_attr_rows) >= 3:
+                records.extend(data_attr_rows)
+                continue
+
             # Headerless table detection
             all_table_rows = table.find_all("tr")
             if len(all_table_rows) >= 5:
@@ -1019,24 +1186,65 @@ def _extract_from_tables(
                     country_idx = None
                     product_idx = None
                     rows = all_table_rows
-                    last_table_schema = (company_idx, booth_idx, hall_idx, web_idx, email_idx, phone_idx, address_idx, country_idx, product_idx)
+                    schema_groups = [(company_idx, booth_idx, hall_idx, web_idx, email_idx, phone_idx, address_idx, country_idx, product_idx)]
+                    last_table_schema = schema_groups
                 else:
                     continue
             else:
                 continue
 
+        # Check if table data rows have an unlabelled leading index/serial-number column
+        # e.g., Header has: [Company, Booth, Country] (len 3), while data rows have: [1, Acme Corp, A-101, India] (len 4)
+        col_offset = 0
+        first_group = schema_groups[0] if schema_groups else None
+        first_c_idx = first_group[0] if first_group else None
+        if len(rows) > 0 and first_c_idx is not None:
+            sample_data_cells = [r.find_all(["td", "th"]) for r in rows[:10]]
+            sample_data_cells = [c for c in sample_data_cells if len(c) > first_c_idx + 1]
+            if sample_data_cells:
+                shifted_matches = sum(
+                    1 for c in sample_data_cells
+                    if c[0].get_text(" ", strip=True).rstrip(".").isdigit()
+                    and not _is_valid_company_name(c[first_c_idx].get_text(" ", strip=True))
+                    and _is_valid_company_name(c[first_c_idx + 1].get_text(" ", strip=True))
+                )
+                if shifted_matches >= min(2, len(sample_data_cells)):
+                    col_offset = 1
+
+        effective_groups = []
+        for (c_idx, b_idx, h_idx, w_idx, em_idx, ph_idx, a_idx, ctry_idx, p_idx) in schema_groups:
+            effective_groups.append((
+                c_idx + col_offset if c_idx is not None else None,
+                b_idx + col_offset if b_idx is not None else None,
+                h_idx + col_offset if h_idx is not None else None,
+                w_idx + col_offset if w_idx is not None else None,
+                em_idx + col_offset if em_idx is not None else None,
+                ph_idx + col_offset if ph_idx is not None else None,
+                a_idx + col_offset if a_idx is not None else None,
+                ctry_idx + col_offset if ctry_idx is not None else None,
+                p_idx + col_offset if p_idx is not None else None,
+            ))
+
         for row in rows:
-                cols = row.find_all(["td", "th"])
-                if len(cols) <= company_idx:
+            cols = row.find_all(["td", "th"])
+            for (c_idx, b_idx, h_idx, w_idx, em_idx, ph_idx, a_idx, ctry_idx, p_idx) in effective_groups:
+                if c_idx is None or len(cols) <= c_idx:
                     continue
-                name = cols[company_idx].get_text(" ", strip=True)
+                name = cols[c_idx].get_text(" ", strip=True)
                 if not _is_valid_company_name(name):
                     continue
 
-                booth = cols[booth_idx].get_text(" ", strip=True) if booth_idx is not None and len(cols) > booth_idx else None
-                hall = cols[hall_idx].get_text(" ", strip=True) if hall_idx is not None and len(cols) > hall_idx else None
-                address = cols[address_idx].get_text(" ", strip=True) if address_idx is not None and len(cols) > address_idx else None
-                country = cols[country_idx].get_text(" ", strip=True) if country_idx is not None and len(cols) > country_idx else None
+                booth = cols[b_idx].get_text(" ", strip=True) if b_idx is not None and len(cols) > b_idx else None
+                hall = cols[h_idx].get_text(" ", strip=True) if h_idx is not None and len(cols) > h_idx else None
+                address = cols[a_idx].get_text(" ", strip=True) if a_idx is not None and len(cols) > a_idx else None
+                country = cols[ctry_idx].get_text(" ", strip=True) if ctry_idx is not None and len(cols) > ctry_idx else None
+
+                # Split combined hall and booth column (e.g. "6-D291 (E)" -> Hall 6, Booth D291 (E))
+                if (hall and booth and hall == booth) or (booth and not hall):
+                    m_combo = re.match(r"^(?:hall\s*)?(\d+)\s*[-/]\s*([A-Za-z0-9\(\)\s\.\-]+)$", (booth or hall).strip(), re.I)
+                    if m_combo:
+                        hall = f"Hall {m_combo.group(1)}"
+                        booth = m_combo.group(2).strip()
 
                 # Clean hall and booth against header leakage or dummy dash
                 if hall:
@@ -1058,7 +1266,7 @@ def _extract_from_tables(
                     else:
                         country = country_clean
 
-                product_raw = cols[product_idx].get_text(" ", strip=True) if product_idx is not None and len(cols) > product_idx else None
+                product_raw = cols[p_idx].get_text(" ", strip=True) if p_idx is not None and len(cols) > p_idx else None
                 products = []
                 if product_raw:
                     p_clean = product_raw.strip()
@@ -1066,15 +1274,15 @@ def _extract_from_tables(
                         products = [p.strip() for p in re.split(r"[,;/]+", p_clean) if p.strip()]
 
                 web = None
-                if web_idx is not None and len(cols) > web_idx:
-                    a = cols[web_idx].find("a", href=True)
-                    web = urljoin(source_url, a["href"]) if a else cols[web_idx].get_text(" ", strip=True)
+                if w_idx is not None and len(cols) > w_idx:
+                    a = cols[w_idx].find("a", href=True)
+                    web = urljoin(source_url, a["href"]) if a else cols[w_idx].get_text(" ", strip=True)
 
-                email = cols[email_idx].get_text(" ", strip=True) if email_idx is not None and len(cols) > email_idx else None
-                phone = cols[phone_idx].get_text(" ", strip=True) if phone_idx is not None and len(cols) > phone_idx else None
+                email = cols[em_idx].get_text(" ", strip=True) if em_idx is not None and len(cols) > em_idx else None
+                phone = cols[ph_idx].get_text(" ", strip=True) if ph_idx is not None and len(cols) > ph_idx else None
 
                 detail_url = None
-                a_co = cols[company_idx].find("a", href=True)
+                a_co = cols[c_idx].find("a", href=True)
                 if a_co and not _is_inside_global_layout(a_co):
                     href = a_co["href"].strip()
                     if href and not href.startswith(("#", "javascript:")):
@@ -1087,7 +1295,7 @@ def _extract_from_tables(
                         elif not web:
                             web = full_u
 
-                records.append(normalize_record(ExhibitorRecord(
+                rec_tbl = normalize_record(ExhibitorRecord(
                     company_name=name,
                     booth=booth,
                     hall=hall,
@@ -1101,8 +1309,35 @@ def _extract_from_tables(
                     detail_url=detail_url,
                     source_url=source_url,
                     confidence=0.9,
-                )))
-    return records
+                ))
+                records.append(rec_tbl)
+                if context_out is not None:
+                    th_hdrs = [th.get_text(" ", strip=True) for th in table.find_all("th")]
+                    context_out.append((row, th_hdrs, len(records) - 1))
+    # Deduplicate and enrich records across multiple tables on the page
+    merged: dict[str, ExhibitorRecord] = {}
+    merged_ctx: dict[str, Any] = {}
+    for idx, r in enumerate(records):
+        k = normalize_company_name(r.company_name).lower()
+        if k not in merged:
+            merged[k] = r
+            if context_out is not None and idx < len(context_out):
+                merged_ctx[k] = context_out[idx]
+        else:
+            existing = merged[k]
+            if not existing.booth and r.booth:
+                existing.booth = r.booth
+            if not existing.hall and r.hall:
+                existing.hall = r.hall
+            if not existing.country and r.country:
+                existing.country = r.country
+            if not existing.website and r.website:
+                existing.website = r.website
+            if not existing.category and r.category:
+                existing.category = r.category
+    if context_out is not None:
+        context_out[:] = [merged_ctx[k] for k in merged.keys() if k in merged_ctx]
+    return list(merged.values())
 
 
 def _extract_from_lists(
@@ -1110,6 +1345,7 @@ def _extract_from_lists(
     source_url: str,
     base_host: str,
     exclude_containers: list | None = None,
+    context_out: list | None = None,
 ) -> list[ExhibitorRecord]:
     records: list[ExhibitorRecord] = []
     seen_names = set()
@@ -1143,13 +1379,15 @@ def _extract_from_lists(
                 continue
             rec = _extract_from_card(li, source_url, base_host)
             if rec and rec.company_name and _is_valid_company_name(rec.company_name):
-                valid_lis.append(rec)
+                valid_lis.append((rec, li))
         if len(valid_lis) >= 5 and (len(valid_lis) / len(lis) >= 0.45):
-            for rec in valid_lis:
+            for rec, li_el in valid_lis:
                 norm_n = rec.company_name.lower()
                 if norm_n not in seen_names:
                     seen_names.add(norm_n)
                     records.append(rec)
+                    if context_out is not None:
+                        context_out.append(li_el)
 
     return records
 
@@ -1177,8 +1415,11 @@ def _extract_from_scripts(
         if text_clean.startswith(("[", "{")):
             json_candidates.append(text_clean)
 
-        for m in re.finditer(r"=\s*(\[\s*\{.*?\}\s*\])\s*(?:;|\n|$)", text, re.DOTALL):
-            json_candidates.append(m.group(1))
+        for m in re.finditer(r"(?:(?:var|let|const)\s+)?([a-zA-Z0-9_$]+)?\s*=\s*(\[\s*\{.*?\}\s*\])\s*(?:;|\n|$)", text, re.DOTALL):
+            var_name = (m.group(1) or "").lower()
+            if any(ign in var_name for ign in ["segment", "category", "categories", "filter", "dropdown", "taxonomy", "taxonomies", "sector", "industry"]):
+                continue
+            json_candidates.append(m.group(2))
 
         for m in re.finditer(r"=\s*(\{\s*[\"'].*?\}\s*)\s*(?:;|\n|$)", text, re.DOTALL):
             json_candidates.append(m.group(1))
@@ -1327,6 +1568,9 @@ def _extract_from_links(
 def _extract_html_records_internal(
     html: str,
     source_url: str,
+    context_out: list | None = None,
+    extraction_method_prefix: str = "HTML",
+    pagination_page: Optional[int] = None,
 ) -> list[ExhibitorRecord]:
 
     soup = BeautifulSoup(html, "html.parser")
@@ -1489,17 +1733,20 @@ def _extract_html_records_internal(
             candidate_options.sort(
                 key=lambda opt: (
                     opt["valid_count"] > 0,
-                    opt["detail_count"] > 0,
+                    opt["booth_count"] > 0,
+                    opt["has_exhibitor_class"],
+                    opt["detail_count"] > 0 or opt["web_count"] > 0,
+                    opt["booth_count"],
                     opt["valid_count"],
                     opt["detail_count"],
+                    opt["web_count"],
                     opt["total_count"],
-                    opt["has_exhibitor_class"],
                 ),
                 reverse=True,
             )
             candidate_containers = candidate_options[0]["elements"]
 
-    # Extract records from discovered containers (filtering to top-level containers only)
+    # Extract records from discovered containers
     records = []
     if candidate_containers:
         container_ids = {id(c) for c in candidate_containers}
@@ -1507,32 +1754,96 @@ def _extract_html_records_internal(
             c for c in candidate_containers
             if not any(id(p) in container_ids for p in c.parents)
         ]
-        for card in top_containers:
+        leaf_containers = [
+            c for c in candidate_containers
+            if not any(id(child) in container_ids for child in c.find_all(recursive=True))
+        ]
+
+        # Evaluate top_containers first
+        top_recs = []
+        top_provs = []
+        for idx, card in enumerate(top_containers):
             rec = _extract_from_card(card, source_url, base_host)
             if rec:
-                records.append(rec)
+                top_recs.append(rec)
+                if context_out is not None:
+                    top_provs.append(_build_dom_provenance(
+                        card, source_url, f"{extraction_method_prefix}_CARD",
+                        card_index=idx, pagination_page=pagination_page,
+                    ))
+
+        # If an outer container wrapped multiple candidate cards (common in CSS grid/Bootstrap/CMS layouts),
+        # top_containers will contain only the outer wrapper(s) and yield very few records, while leaf_containers
+        # contains the true individual items. We evaluate leaf_containers when they form a distinct item cluster.
+        if len(leaf_containers) > len(top_containers) and len(leaf_containers) >= 3:
+            leaf_recs = []
+            leaf_provs = []
+            for idx, card in enumerate(leaf_containers):
+                rec = _extract_from_card(card, source_url, base_host)
+                if rec:
+                    leaf_recs.append(rec)
+                    if context_out is not None:
+                        leaf_provs.append(_build_dom_provenance(
+                            card, source_url, f"{extraction_method_prefix}_CARD",
+                            card_index=idx, pagination_page=pagination_page,
+                        ))
+            if len(leaf_recs) > len(top_recs):
+                records = leaf_recs
+                if context_out is not None:
+                    context_out[:] = leaf_provs
+            else:
+                records = top_recs
+                if context_out is not None:
+                    context_out[:] = top_provs
+        else:
+            records = top_recs
+            if context_out is not None:
+                context_out[:] = top_provs
 
     # ------------------------------------------------------------------
     # Strategy 2: Directory Table Extraction
     # ------------------------------------------------------------------
-    table_recs = _extract_from_tables(soup, source_url, exclude_containers=candidate_containers)
+    table_raw_ctx = [] if context_out is not None else None
+    table_recs = _extract_from_tables(soup, source_url, exclude_containers=candidate_containers, context_out=table_raw_ctx)
     if table_recs:
         if not records or len(table_recs) > len(records):
             records = table_recs
+            if context_out is not None and table_raw_ctx is not None:
+                context_out[:] = [
+                    _build_dom_provenance(
+                        row_el, source_url, f"{extraction_method_prefix}_TABLE",
+                        table_headers=hdrs, row_index=r_idx, pagination_page=pagination_page,
+                    )
+                    for row_el, hdrs, r_idx in table_raw_ctx
+                ]
 
     # ------------------------------------------------------------------
     # Strategy 2b: Directory List Extraction (ul / ol lists of exhibitors)
     # ------------------------------------------------------------------
-    list_recs = _extract_from_lists(soup, source_url, base_host)
+    list_raw_ctx = [] if context_out is not None else None
+    list_recs = _extract_from_lists(soup, source_url, base_host, context_out=list_raw_ctx)
     if list_recs:
         if not records or len(list_recs) > len(records):
             records = list_recs
+            if context_out is not None and list_raw_ctx is not None:
+                context_out[:] = [
+                    _build_dom_provenance(
+                        li_el, source_url, f"{extraction_method_prefix}_LIST",
+                        card_index=idx, pagination_page=pagination_page,
+                    )
+                    for idx, li_el in enumerate(list_raw_ctx)
+                ]
         else:
             existing_names = {r.company_name.lower() for r in records if r.company_name}
-            for lr in list_recs:
+            for idx, lr in enumerate(list_recs):
                 if lr.company_name and lr.company_name.lower() not in existing_names:
                     records.append(lr)
                     existing_names.add(lr.company_name.lower())
+                    if context_out is not None and list_raw_ctx is not None and idx < len(list_raw_ctx):
+                        context_out.append(_build_dom_provenance(
+                            list_raw_ctx[idx], source_url, f"{extraction_method_prefix}_LIST",
+                            card_index=idx, pagination_page=pagination_page,
+                        ))
 
     # ------------------------------------------------------------------
     # Strategy 3: Inline Script Dataset Extraction
@@ -1541,14 +1852,136 @@ def _extract_html_records_internal(
     if script_recs:
         if not records or len(script_recs) > len(records):
             records = script_recs
+            if context_out is not None:
+                context_out[:] = [
+                    _build_dom_provenance(None, source_url, f"{extraction_method_prefix}_SCRIPT", pagination_page=pagination_page)
+                    for _ in script_recs
+                ]
 
     # ------------------------------------------------------------------
     # Strategy 4: Fallback to Link-Based Extraction
     # ------------------------------------------------------------------
     if not records:
         records = _extract_from_links(soup, source_url, base_host)
+        if context_out is not None:
+            context_out[:] = [
+                _build_dom_provenance(None, source_url, f"{extraction_method_prefix}_LINK", pagination_page=pagination_page)
+                for _ in records
+            ]
 
     return records
+
+
+def _find_nearest_heading(el) -> Optional[str]:
+    """Walk up at most 3 levels to find a section-scoped heading without grabbing global hero h1."""
+    curr = el
+    for _ in range(3):
+        if not curr or curr.name in ("body", "html", "[document]"):
+            break
+        # Check immediate preceding heading sibling
+        prev = curr.find_previous_sibling(["h1", "h2", "h3", "h4"])
+        if prev and prev.get_text(" ", strip=True):
+            return prev.get_text(" ", strip=True)[:150]
+        parent = curr.parent
+        if parent and parent.name not in ("body", "html", "[document]"):
+            # Check direct child heading of parent section
+            for child in parent.find_all(["h1", "h2", "h3", "h4"], recursive=False):
+                txt = child.get_text(" ", strip=True)
+                if txt:
+                    return txt[:150]
+        curr = parent
+    return None
+
+
+def _build_dom_provenance(
+    el: Any,
+    source_url: str,
+    extraction_method: str,
+    table_headers: Optional[list[str]] = None,
+    row_index: Optional[int] = None,
+    card_index: Optional[int] = None,
+    pagination_page: Optional[int] = None,
+):
+    from app.core.contracts import CandidateProvenance
+
+    if el is None:
+        return CandidateProvenance(
+            source_url=source_url,
+            extraction_method=extraction_method,
+            pagination_page=pagination_page,
+        )
+
+    c_tag = getattr(el, "name", None)
+    c_classes = [str(c) for c in (el.get("class") or []) if c]
+    anc_classes: list[str] = []
+    anc_ids: list[str] = []
+    for depth, p in enumerate(el.parents):
+        if depth >= 5 or not getattr(p, "name", None) or p.name in ("body", "html", "[document]"):
+            break
+        for cls in (p.get("class") or []):
+            if cls and str(cls) not in anc_classes:
+                anc_classes.append(str(cls))
+        pid = p.get("id")
+        if pid and str(pid) not in anc_ids:
+            anc_ids.append(str(pid))
+
+    return CandidateProvenance(
+        source_url=source_url,
+        extraction_method=extraction_method,
+        container_tag=c_tag,
+        container_classes=c_classes,
+        ancestor_classes=anc_classes,
+        ancestor_ids=anc_ids,
+        nearest_heading=_find_nearest_heading(el),
+        surrounding_text=el.get_text(" ", strip=True),
+        table_headers=list(table_headers or []),
+        row_index=row_index,
+        card_index=card_index,
+        pagination_page=pagination_page,
+    )
+
+
+def extract_html_records_with_context(
+    html: str,
+    source_url: str,
+    extraction_method_prefix: str = "HTML",
+    pagination_page: Optional[int] = None,
+) -> tuple[list[ExhibitorRecord], list]:
+    """
+    Context-aware HTML extraction returning (records, CandidateProvenance list)
+    aligned 1:1 while preserving extract_html_records() public signature unchanged.
+    """
+    from app.core.contracts import CandidateProvenance
+
+    soup = BeautifulSoup(html, "html.parser")
+    base_host = urlparse(source_url).netloc.lower()
+
+    # Run internal extraction via public extract_html_records first? No, run _extract_html_records_internal
+    # with context tracking on soup elements.
+    prov_items: list[tuple[ExhibitorRecord, CandidateProvenance]] = []
+
+    # Re-use _extract_html_records_internal for strategy selection, capturing provenance
+    records_ctx: list = []
+    recs = _extract_html_records_internal(
+        html=html,
+        source_url=source_url,
+        context_out=records_ctx,
+        extraction_method_prefix=extraction_method_prefix,
+        pagination_page=pagination_page,
+    )
+    if records_ctx and len(records_ctx) == len(recs):
+        return recs, records_ctx
+
+    # Fallback: build default provenance when script/link/adapter fallback ran
+    default_provs = [
+        CandidateProvenance(
+            source_url=source_url,
+            extraction_method=f"{extraction_method_prefix}_FALLBACK",
+            pagination_page=pagination_page,
+        )
+        for _ in recs
+    ]
+    return recs, default_provs
 
 
 def extract_html_records(
